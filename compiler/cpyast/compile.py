@@ -1,8 +1,11 @@
 """Parse C, check a C99 subset, emit a Python ast.Module.
 
-Codegen follows the otcc_py lesson: no label dispatcher, plain Python locals
-for scalars that do not escape, and memoryview-style pointers (see cpyast.rt)
-only where C needs an address. Integer rules are the ones in the cpyast spec,
+Codegen follows the otcc_py lesson: plain Python locals for scalars that do
+not escape, and memoryview-style pointers (see cpyast.rt) only where C needs
+an address. A function with no goto and no Duff's device is generated exactly as before.
+A forward goto that does not enter a loop, switch, or if is a local flag.
+A backward goto, a jump into a loop or switch, or Duff's device is a local
+program counter in that function only. Integer rules are the ones in the cpyast spec,
 not the otcc dialect: signed values are unbounded until a landing point,
 unsigned values stay in the 2**150 ring.
 """
@@ -94,6 +97,17 @@ class CError(Exception):
     def __init__(self, message: str):
         super().__init__(message)
         self.message = message
+
+
+class _BB:
+    """One straight-line chunk of a function lowered to a program counter."""
+
+    __slots__ = ("stmts", "term", "idn")
+
+    def __init__(self) -> None:
+        self.stmts: list[ast.stmt] = []
+        self.term: tuple | None = None
+        self.idn: int = 0
 
 
 @dataclass
@@ -276,6 +290,17 @@ class Compiler:
         # the inner one-shot loop so a for/do increment or test still runs.
         self.loops: list = []
         self.loop_i = 0
+        # simple_mode is set only while lowering a function whose every goto is
+        # a forward edge to an enclosing block. It must stay false for every
+        # other function: those paths have to match v7 byte for byte.
+        self.simple_mode = False
+        self.simple_g: str | None = None
+        self.simple_loops: list = []
+        self.simple_sw: list = []
+        self._ctrl: dict | None = None
+        self._label_ids: dict[str, int] = {}
+        self._loop_label_names: dict[int, set[str]] = {}
+        self._sw_label_names: dict[int, set[str]] = {}
         self.tmp_i = 0
         self.used_py: set[str] = {"_M150", "_LMAP", "_rt"}
         self.globals_assigned: set[str] = set()
@@ -2688,6 +2713,101 @@ class Compiler:
         return self.apply_line(node, self._gen_stmt(node))
 
     def _gen_stmt(self, node: c_ast.Node) -> list[ast.stmt]:
+        if self.simple_mode:
+            return self._gen_stmt_simple(node)
+        return self._gen_stmt_core(node)
+
+    def _gen_stmt_simple(self, node: c_ast.Node) -> list[ast.stmt]:
+        """Forward goto: skip with `_gt` until the label clears it. Compounds and
+        labels stay visible so a jump can land; every other statement is gated.
+        """
+        if isinstance(node, c_ast.Compound):
+            return self.gen_compound(node, fresh=True)
+        if isinstance(node, c_ast.Label):
+            lid = self._label_ids[node.name]
+            g = self.simple_g
+            assert g is not None
+            clear = ast.If(
+                test=ast.Compare(left=self.nm(g), ops=[ast.Eq()], comparators=[self.const(lid)]),
+                body=[ast.Assign(targets=[self.nm(g, ast.Store())], value=self.const(0))],
+                orelse=[],
+            )
+            return [clear] + self._gen_stmt_simple(node.stmt)
+        if isinstance(node, c_ast.Goto):
+            return [self._simple_goto(node)]
+        inner = self._gen_stmt_core(node)
+        if not inner:
+            return []
+        g = self.simple_g
+        assert g is not None
+        return [
+            ast.If(
+                test=ast.Compare(left=self.nm(g), ops=[ast.Eq()], comparators=[self.const(0)]),
+                body=inner,
+                orelse=[],
+            )
+        ]
+
+    def _simple_goto(self, node: c_ast.Goto) -> ast.stmt:
+        g = self.simple_g
+        assert g is not None
+        if node.name not in self._label_ids:
+            self.err(f"undefined label '{node.name}'", node)
+        lid = self._label_ids[node.name]
+        body: list[ast.stmt] = [
+            ast.Assign(targets=[self.nm(g, ast.Store())], value=self.const(lid))
+        ]
+        for run, labs in self.simple_sw:
+            if lid not in labs:
+                body.append(ast.Assign(targets=[self.nm(run, ast.Store())], value=self.const(False)))
+        return ast.If(
+            test=ast.Compare(left=self.nm(g), ops=[ast.Eq()], comparators=[self.const(0)]),
+            body=body,
+            orelse=[],
+        )
+
+    def _simple_exit_guard(self, loop: c_ast.Node, inner_flag: str | None = None) -> list[ast.stmt]:
+        """Break a loop while a forward goto is aiming at a label outside it.
+
+        Placed at the end of the body, before the C step, so `i`/`j` stay put.
+        A label inside this loop is not a reason to break: the flag is cleared
+        when that label is passed.
+        """
+        if not self.simple_mode or self.simple_g is None:
+            return []
+        g = self.simple_g
+        names = self._loop_label_names.get(id(loop), ())
+        ids = sorted(self._label_ids[n] for n in names if n in self._label_ids)
+        nz = self.nm(g)
+        if ids:
+            test: ast.expr = ast.BoolOp(
+                op=ast.And(),
+                values=[
+                    nz,
+                    ast.UnaryOp(
+                        op=ast.Not(),
+                        operand=ast.Compare(
+                            left=self.nm(g),
+                            ops=[ast.In()],
+                            comparators=[
+                                ast.Tuple(elts=[self.const(i) for i in ids], ctx=ast.Load())
+                            ],
+                        ),
+                    ),
+                ],
+            )
+        else:
+            test = nz
+        if inner_flag is None:
+            brk: list[ast.stmt] = [ast.Break()]
+        else:
+            brk = [
+                ast.Assign(targets=[self.nm(inner_flag, ast.Store())], value=self.const(True)),
+                ast.Break(),
+            ]
+        return [ast.If(test=test, body=brk, orelse=[])]
+
+    def _gen_stmt_core(self, node: c_ast.Node) -> list[ast.stmt]:
         if isinstance(node, c_ast.Compound):
             return self.block_wrap(self.gen_compound(node, fresh=True))
         if isinstance(node, c_ast.Decl):
@@ -2853,6 +2973,9 @@ class Compiler:
         ce, ct = self.gen_expr(node.cond)
         test = self.as_bool(ce, ct)
         body = self.as_body(node.stmt)
+        guard = self._simple_exit_guard(node)
+        if guard:
+            body = body + guard
         self.loops.pop()
         return [ast.While(test=test, body=body, orelse=[])]
 
@@ -2863,6 +2986,9 @@ class Compiler:
             self.loops.append("py")
             body = self.as_body(node.stmt)
             self.loops.pop()
+            guard = self._simple_exit_guard(node)
+            if guard:
+                body = body + guard
             ce, ct = self.gen_expr(node.cond)
             test = self.as_bool(ce, ct)
             return [
@@ -2879,6 +3005,9 @@ class Compiler:
         self.loops.append(("inner", flag))
         body = self.as_body(node.stmt)
         self.loops.pop()
+        guard = self._simple_exit_guard(node, flag)
+        if guard:
+            body = body + guard
         ce, ct = self.gen_expr(node.cond)
         test = self.as_bool(ce, ct)
         inner = ast.While(test=self.const(True), body=body + [ast.Break()], orelse=[])
@@ -3262,6 +3391,9 @@ class Compiler:
         self.loops.append("py")
         body = self.as_body(node.stmt)
         self.loops.pop()
+        guard = self._simple_exit_guard(node)
+        if guard:
+            body = body + guard
         self.range_trips.pop()
         if outermost:
             self.loop_entry.clear()
@@ -3315,6 +3447,9 @@ class Compiler:
             self.loops.append("py")
             body = self.as_body(node.stmt)
             self.loops.pop()
+            guard = self._simple_exit_guard(node)
+            if guard:
+                body = body + guard
             nxt: list[ast.stmt] = []
             if node.next is not None:
                 e, _ = self.gen_expr(node.next)
@@ -3327,6 +3462,9 @@ class Compiler:
         self.loops.append(("inner", flag))
         body = self.as_body(node.stmt)
         self.loops.pop()
+        guard = self._simple_exit_guard(node, flag)
+        if guard:
+            body = body + guard
         nxt = []
         if node.next is not None:
             e, _ = self.gen_expr(node.next)
@@ -3394,6 +3532,9 @@ class Compiler:
             pre.append(ast.Assign(targets=[self.nm(matched, ast.Store())], value=cmp))
         body: list[ast.stmt] = []
         self.loops.append(("switch", run))
+        if self.simple_mode and self.simple_g is not None:
+            names = self._sw_label_names.get(id(node), ())
+            self.simple_sw.append((run, {self._label_ids[n] for n in names if n in self._label_ids}))
 
         def emit(n: c_ast.Node) -> None:
             if isinstance(n, c_ast.Compound):
@@ -3432,7 +3573,18 @@ class Compiler:
                     emit(s)
                 return
             if isinstance(n, c_ast.Break):
-                body.append(ast.Assign(targets=[self.nm(run, ast.Store())], value=self.const(False)))
+                stop = ast.Assign(targets=[self.nm(run, ast.Store())], value=self.const(False))
+                if self.simple_mode and self.simple_g is not None:
+                    stop = ast.If(
+                        test=ast.Compare(
+                            left=self.nm(self.simple_g),
+                            ops=[ast.Eq()],
+                            comparators=[self.const(0)],
+                        ),
+                        body=[stop],
+                        orelse=[],
+                    )
+                body.append(stop)
                 return
             for s in self.gen_stmt(n):
                 body.append(ast.If(test=self.nm(run), body=[s], orelse=[]))
@@ -3445,6 +3597,8 @@ class Compiler:
         else:
             emit(node.stmt)
         self.loops.pop()
+        if self.simple_mode and self.simple_g is not None:
+            self.simple_sw.pop()
         return self.mark(node) + pre + (body or [ast.Pass()])
 
     def emit_jump(self, kind: str, node: object) -> list[ast.stmt]:
@@ -3901,6 +4055,537 @@ class Compiler:
         """True when the last statement already returns, so a second return is dead."""
         return bool(stmts) and isinstance(stmts[-1], ast.Return)
 
+    def _emit_body(self, fn: c_ast.FuncDef) -> list[ast.stmt]:
+        kind = self._classify_func(fn)
+        if kind == "plain":
+            return self.gen_compound(fn.body, fresh=False)
+        if kind == "simple":
+            return self._emit_simple(fn)
+        return self._emit_fsm(fn)
+
+    def _classify_func(self, fn: c_ast.FuncDef) -> str:
+        """plain: no goto and no Duff. simple: every goto is a forward exit.
+        fsm: backward, into a loop/switch/if, or a case inside a loop.
+        """
+        labels: dict[str, c_ast.Node] = {}
+        gotos: list[c_ast.Goto] = []
+        at: dict[int, tuple] = {}
+        loop_labels: dict[int, set[str]] = {}
+        sw_labels: dict[int, set[str]] = {}
+        duff = False
+        seq = 0
+
+        def walk(node, loops, switches, ifs, sw_depth, depth):
+            nonlocal seq, duff
+            if node is None:
+                return
+            seq += 1
+            if isinstance(node, c_ast.Label):
+                if node.name in labels:
+                    self.err(f"duplicate label '{node.name}'", node)
+                labels[node.name] = node
+                at[id(node)] = (seq, loops, switches, ifs)
+                for lid in loops:
+                    loop_labels.setdefault(lid, set()).add(node.name)
+                for sid in switches:
+                    sw_labels.setdefault(sid, set()).add(node.name)
+            elif isinstance(node, c_ast.Goto):
+                gotos.append(node)
+                at[id(node)] = (seq, loops, switches, ifs)
+            elif isinstance(node, (c_ast.Case, c_ast.Default)) and sw_depth is not None and depth > sw_depth:
+                duff = True
+            if isinstance(node, c_ast.Switch):
+                child_sw = switches | {id(node)}
+                for _, ch in node.children():
+                    walk(ch, loops, child_sw, ifs, depth, depth)
+                return
+            if isinstance(node, (c_ast.While, c_ast.DoWhile, c_ast.For)):
+                child_loops = loops | {id(node)}
+                for _, ch in node.children():
+                    walk(ch, child_loops, switches, ifs, sw_depth, depth + 1)
+                return
+            if isinstance(node, c_ast.If):
+                child_ifs = ifs | {id(node)}
+                for _, ch in node.children():
+                    walk(ch, loops, switches, child_ifs, sw_depth, depth)
+                return
+            for _, ch in node.children():
+                walk(ch, loops, switches, ifs, sw_depth, depth)
+
+        walk(fn.body, frozenset(), frozenset(), frozenset(), None, 0)
+        self._label_ids = {name: i for i, name in enumerate(labels, start=1)}
+        self._loop_label_names = loop_labels
+        self._sw_label_names = sw_labels
+        needs_fsm = duff
+        for g in gotos:
+            if g.name not in labels:
+                self.err(f"undefined label '{g.name}'", g)
+            gp, gl, gs, gi = at[id(g)]
+            lp, ll, ls, li = at[id(labels[g.name])]
+            forward = lp > gp and ll <= gl and ls <= gs and li <= gi
+            if not forward:
+                needs_fsm = True
+        if not gotos and not needs_fsm:
+            return "plain"
+        if needs_fsm:
+            return "fsm"
+        return "simple"
+
+    def _emit_simple(self, fn: c_ast.FuncDef) -> list[ast.stmt]:
+        self.simple_g = self.fresh("gt", "_")
+        self.simple_mode = True
+        self.simple_sw = []
+        pre = [ast.Assign(targets=[self.nm(self.simple_g, ast.Store())], value=self.const(0))]
+        try:
+            body = self.gen_compound(fn.body, fresh=False)
+        finally:
+            self.simple_mode = False
+            self.simple_g = None
+            self.simple_sw = []
+        return pre + body
+
+    # -- finite-state goto / Duff ------------------------------------------
+
+    def _fsm_reset(self) -> None:
+        self._pc = self.fresh("pc", "_")
+        self._fsm_blocks: list[list[ast.stmt]] = []
+        self._fsm_sealed: list[bool] = []
+        self._fsm_cur = 0
+        self._fsm_open = False
+        self._fsm_labels: dict[str, int] = {}
+        self._fsm_fixups: list[tuple[ast.Assign, str, c_ast.Node]] = []
+        self._fsm_brk: list[tuple[str, int, int | None]] = []
+        self._fsm_sw: list[dict] = []
+        self._fsm_capture_depth = 0
+
+    def _range_snap(self) -> tuple:
+        return (
+            dict(self.range_bits),
+            dict(self.fit_bits),
+            dict(self.proven_abs),
+            set(self.nonneg),
+            set(self.ptr_ge0),
+            dict(self.cell_abs),
+            dict(self.bounded),
+            set(self.nonneg_expr),
+        )
+
+    def _range_restore(self, snap: tuple) -> None:
+        rb, fb, pa, nn, pg, ca, bd, ne = snap
+        self.range_bits = dict(rb)
+        self.fit_bits = dict(fb)
+        self.proven_abs = dict(pa)
+        self.nonneg = set(nn)
+        self.ptr_ge0 = set(pg)
+        self.cell_abs = dict(ca)
+        self.bounded = dict(bd)
+        self.nonneg_expr = set(ne)
+
+    def _fsm_new(self) -> int:
+        self._fsm_blocks.append([])
+        self._fsm_sealed.append(False)
+        return len(self._fsm_blocks) - 1
+
+    def _fsm_invalidate(self) -> None:
+        """Joins and backward edges must not keep a range proved on one path."""
+        sc: Scope | None = self.scope
+        while sc is not None:
+            for sym in sc.table.values():
+                if sym.py is None:
+                    continue
+                if sym.ty.kind == "int":
+                    self.range_bits[sym.py] = sym.ty.bits if sym.ty.signed else sym.ty.bits + 1
+                    self.fit_bits.pop(sym.py, None)
+                    self.proven_abs.pop(sym.py, None)
+                    if sym.ty.signed:
+                        self.nonneg.discard(sym.py)
+                    else:
+                        self.nonneg.add(sym.py)
+                elif sym.ty.kind in ("ptr", "arr"):
+                    self.ptr_ge0.discard(sym.py)
+            sc = sc.parent
+        for key in list(self.cell_abs):
+            self.cell_abs[key] = None
+
+    def _fsm_open_at(self, bid: int) -> None:
+        self._fsm_cur = bid
+        self._fsm_open = True
+        self._fsm_sealed[bid] = False
+        self._fsm_invalidate()
+
+    def _fsm_ensure(self) -> None:
+        if self._fsm_open:
+            return
+        if self._fsm_capture_depth:
+            # Unreachable statements after a goto stay in this captured list.
+            self._fsm_open = True
+            return
+        self._fsm_open_at(self._fsm_new())
+
+    def _pc_jump(self, target: int) -> list[ast.stmt]:
+        return [
+            ast.Assign(targets=[self.nm(self._pc, ast.Store())], value=self.const(target)),
+            ast.Continue(),
+        ]
+
+    def _fsm_jump_to(self, target: int) -> None:
+        if not self._fsm_open:
+            return
+        self._fsm_blocks[self._fsm_cur].extend(self._pc_jump(target))
+        self._fsm_sealed[self._fsm_cur] = True
+        self._fsm_open = False
+
+    def _fsm_split(self, test: ast.expr, a: int, b: int) -> None:
+        self._fsm_blocks[self._fsm_cur].append(
+            ast.If(test=test, body=self._pc_jump(a), orelse=self._pc_jump(b))
+        )
+        self._fsm_sealed[self._fsm_cur] = True
+        self._fsm_open = False
+
+    def _fsm_add(self, stmts: list[ast.stmt]) -> None:
+        self._fsm_ensure()
+        self._fsm_blocks[self._fsm_cur].extend(stmts)
+
+    def _emit_fsm(self, fn: c_ast.FuncDef) -> list[ast.stmt]:
+        self.simple_mode = False
+        self._fsm_reset()
+        entry = self._fsm_new()
+        self._fsm_open_at(entry)
+        if isinstance(fn.body, c_ast.Compound):
+            for it in fn.body.block_items or []:
+                self._fsm_stmt(it)
+        elif fn.body is not None:
+            self._fsm_stmt(fn.body)
+        if self._fsm_open:
+            self._fsm_blocks[self._fsm_cur].append(ast.Break())
+            self._fsm_sealed[self._fsm_cur] = True
+            self._fsm_open = False
+        for ph, name, node in self._fsm_fixups:
+            bid = self._fsm_labels.get(name)
+            if bid is None:
+                self.err(f"undefined label '{name}'", node)
+            ph.value = self.const(bid)
+        bodies: list[list[ast.stmt]] = []
+        for i, blk in enumerate(self._fsm_blocks):
+            if not blk:
+                blk = [ast.Break()]
+            elif not self._fsm_sealed[i]:
+                blk = blk + [ast.Break()]
+            bodies.append(blk)
+        orelse: list[ast.stmt] = [ast.Break()]
+        for i in range(len(bodies) - 1, -1, -1):
+            orelse = [
+                ast.If(
+                    test=ast.Compare(
+                        left=self.nm(self._pc), ops=[ast.Eq()], comparators=[self.const(i)]
+                    ),
+                    body=bodies[i],
+                    orelse=orelse,
+                )
+            ]
+        return [
+            ast.Assign(targets=[self.nm(self._pc, ast.Store())], value=self.const(0)),
+            ast.While(test=self.const(True), body=orelse, orelse=[]),
+        ]
+
+    def _fsm_stmt(self, node: c_ast.Node) -> None:
+        if isinstance(node, c_ast.Compound):
+            self.push()
+            for it in node.block_items or []:
+                self._fsm_stmt(it)
+            self.pop()
+            return
+        if isinstance(node, c_ast.Label):
+            self._fsm_label(node)
+            return
+        if isinstance(node, c_ast.Goto):
+            self._fsm_goto(node)
+            return
+        if isinstance(node, c_ast.If):
+            self._fsm_if(node)
+            return
+        if isinstance(node, c_ast.While):
+            self._fsm_while(node)
+            return
+        if isinstance(node, c_ast.DoWhile):
+            self._fsm_do(node)
+            return
+        if isinstance(node, c_ast.For):
+            self._fsm_for(node)
+            return
+        if isinstance(node, c_ast.Switch):
+            self._fsm_switch(node)
+            return
+        if isinstance(node, c_ast.Case):
+            self._fsm_case(node, default=False)
+            return
+        if isinstance(node, c_ast.Default):
+            self._fsm_case(node, default=True)
+            return
+        if isinstance(node, c_ast.Return):
+            self._fsm_add(self.apply_line(node, self.gen_return(node)))
+            self._fsm_sealed[self._fsm_cur] = True
+            self._fsm_open = False
+            return
+        if isinstance(node, c_ast.Break):
+            self._fsm_break(node)
+            return
+        if isinstance(node, c_ast.Continue):
+            self._fsm_cont(node)
+            return
+        if isinstance(node, c_ast.EmptyStatement):
+            return
+        if isinstance(node, c_ast.DeclList):
+            for d in node.decls:
+                self._fsm_stmt(d)
+            return
+        self._fsm_add(self.apply_line(node, self._gen_stmt_core(node)))
+
+    def _fsm_label(self, node: c_ast.Label) -> None:
+        if node.name in self._fsm_labels:
+            self.err(f"duplicate label '{node.name}'", node)
+        bid = self._fsm_new()
+        self._fsm_labels[node.name] = bid
+        if self._fsm_open:
+            self._fsm_jump_to(bid)
+        self._fsm_open_at(bid)
+        if node.stmt is not None:
+            self._fsm_stmt(node.stmt)
+
+    def _fsm_goto(self, node: c_ast.Goto) -> None:
+        self._fsm_ensure()
+        ph = ast.Assign(targets=[self.nm(self._pc, ast.Store())], value=self.const(-1))
+        self._fsm_fixups.append((ph, node.name, node))
+        blk = self._fsm_blocks[self._fsm_cur]
+        blk.extend(self.apply_line(node, [ph, ast.Continue()]))
+        self._fsm_sealed[self._fsm_cur] = True
+        self._fsm_open = False
+
+    def _fsm_if(self, node: c_ast.If) -> None:
+        # An if with no label, loop, or switch inside is ordinary Python. A goto
+        # in a branch is `pc = L; continue`, which returns to this dispatcher.
+        if not self._needs_blocks(node.iftrue) and not self._needs_blocks(node.iffalse):
+            self._fsm_inline_if(node)
+            return
+        self._fsm_ensure()
+        ce, ct = self.gen_expr(node.cond)
+        test = self.as_bool(ce, ct)
+        then_b = self._fsm_new()
+        else_b = self._fsm_new()
+        join_b = self._fsm_new()
+        arm = ast.If(test=test, body=self._pc_jump(then_b), orelse=self._pc_jump(else_b))
+        self._fsm_blocks[self._fsm_cur].extend(self.apply_line(node, [arm]))
+        self._fsm_sealed[self._fsm_cur] = True
+        self._fsm_open = False
+        self._fsm_open_at(then_b)
+        if node.iftrue is not None:
+            self._fsm_stmt(node.iftrue)
+        if self._fsm_open:
+            self._fsm_jump_to(join_b)
+        self._fsm_open_at(else_b)
+        if node.iffalse is not None:
+            self._fsm_stmt(node.iffalse)
+        if self._fsm_open:
+            self._fsm_jump_to(join_b)
+        self._fsm_open_at(join_b)
+
+    def _needs_blocks(self, node: c_ast.Node | None) -> bool:
+        if node is None:
+            return False
+        if isinstance(node, (c_ast.Label, c_ast.While, c_ast.DoWhile, c_ast.For, c_ast.Switch, c_ast.Case, c_ast.Default)):
+            return True
+        for _, ch in node.children():
+            if self._needs_blocks(ch):
+                return True
+        return False
+
+    def _stmts_exit(self, stmts: list[ast.stmt]) -> bool:
+        if not stmts:
+            return False
+        last = stmts[-1]
+        if isinstance(last, (ast.Continue, ast.Return, ast.Break)):
+            return True
+        if isinstance(last, ast.If):
+            return self._stmts_exit(last.body) and self._stmts_exit(last.orelse)
+        return False
+
+    def _fsm_capture(self, node: c_ast.Node | None) -> list[ast.stmt]:
+        if node is None:
+            return []
+        buf: list[ast.stmt] = []
+        saved = (self._fsm_blocks, self._fsm_sealed, self._fsm_cur, self._fsm_open)
+        self._fsm_blocks = [buf]
+        self._fsm_sealed = [False]
+        self._fsm_cur = 0
+        self._fsm_open = True
+        self._fsm_capture_depth += 1
+        try:
+            self._fsm_stmt(node)
+        finally:
+            self._fsm_capture_depth -= 1
+            self._fsm_blocks, self._fsm_sealed, self._fsm_cur, self._fsm_open = saved
+        return buf
+
+    def _fsm_inline_if(self, node: c_ast.If) -> None:
+        self._fsm_ensure()
+        ce, ct = self.gen_expr(node.cond)
+        test = self.as_bool(ce, ct)
+        snap = self._range_snap()
+        then_body = self._fsm_capture(node.iftrue)
+        self._range_restore(snap)
+        else_body = self._fsm_capture(node.iffalse) if node.iffalse is not None else []
+        self._range_restore(snap)
+        self._fsm_invalidate()
+        if not then_body:
+            then_body = [ast.Pass()]
+        arm = ast.If(test=test, body=then_body, orelse=else_body)
+        self._fsm_blocks[self._fsm_cur].extend(self.apply_line(node, [arm]))
+        if self._stmts_exit(then_body) and (node.iffalse is not None and self._stmts_exit(else_body)):
+            self._fsm_sealed[self._fsm_cur] = True
+            self._fsm_open = False
+
+    def _fsm_while(self, node: c_ast.While) -> None:
+        self._saturate_loop(node.cond, node.stmt)
+        head, body, after = self._fsm_new(), self._fsm_new(), self._fsm_new()
+        self._fsm_jump_to(head)
+        self._fsm_open_at(head)
+        ce, ct = self.gen_expr(node.cond)
+        self._fsm_split(self._not(self.as_bool(ce, ct)), after, body)
+        self._fsm_open_at(body)
+        self._fsm_brk.append(("loop", after, head))
+        if node.stmt is not None:
+            self._fsm_stmt(node.stmt)
+        self._fsm_brk.pop()
+        if self._fsm_open:
+            self._fsm_jump_to(head)
+        self._fsm_open_at(after)
+
+    def _fsm_do(self, node: c_ast.DoWhile) -> None:
+        self._saturate_loop(node.stmt, node.cond)
+        body, cond_b, after = self._fsm_new(), self._fsm_new(), self._fsm_new()
+        self._fsm_jump_to(body)
+        self._fsm_open_at(body)
+        self._fsm_brk.append(("loop", after, cond_b))
+        if node.stmt is not None:
+            self._fsm_stmt(node.stmt)
+        self._fsm_brk.pop()
+        if self._fsm_open:
+            self._fsm_jump_to(cond_b)
+        self._fsm_open_at(cond_b)
+        ce, ct = self.gen_expr(node.cond)
+        self._fsm_split(self.as_bool(ce, ct), body, after)
+        self._fsm_open_at(after)
+
+    def _fsm_for(self, node: c_ast.For) -> None:
+        self.push()
+        if node.init is not None:
+            if isinstance(node.init, c_ast.DeclList):
+                for d in node.init.decls:
+                    self._fsm_stmt(d)
+            else:
+                self._fsm_stmt(node.init)
+        self._saturate_loop(node.cond, node.next, node.stmt)
+        head, body, step, after = self._fsm_new(), self._fsm_new(), self._fsm_new(), self._fsm_new()
+        self._fsm_jump_to(head)
+        self._fsm_open_at(head)
+        if node.cond is None:
+            self._fsm_jump_to(body)
+        else:
+            ce, ct = self.gen_expr(node.cond)
+            self._fsm_split(self._not(self.as_bool(ce, ct)), after, body)
+        self._fsm_open_at(body)
+        self._fsm_brk.append(("loop", after, step))
+        if node.stmt is not None:
+            self._fsm_stmt(node.stmt)
+        self._fsm_brk.pop()
+        if self._fsm_open:
+            self._fsm_jump_to(step)
+        self._fsm_open_at(step)
+        if node.next is not None:
+            self._fsm_stmt(node.next)
+        if self._fsm_open:
+            self._fsm_jump_to(head)
+        self.pop()
+        self._fsm_open_at(after)
+
+    def _fsm_switch(self, node: c_ast.Switch) -> None:
+        self._fsm_ensure()
+        ce, ct = self.gen_expr(node.cond)
+        ce, ct = self.promote(ce, ct)
+        if ct.kind != "int":
+            self.err("switch quantity is not an integer", node)
+        tmp = self.tmp()
+        self._fsm_blocks[self._fsm_cur].extend(
+            self.apply_line(node, [ast.Assign(targets=[self.nm(tmp, ast.Store())], value=ce)])
+        )
+        disp, after = self._fsm_new(), self._fsm_new()
+        self._fsm_jump_to(disp)
+        sw: dict = {"after": after, "cases": [], "default": None, "tmp": tmp}
+        self._fsm_sw.append(sw)
+        self._fsm_brk.append(("switch", after, None))
+        # Body is reached only through a case. An open dead block would fall into
+        # the first case and run statements that C skips.
+        self._fsm_open = False
+        if node.stmt is not None:
+            self._fsm_stmt(node.stmt)
+        self._fsm_brk.pop()
+        self._fsm_sw.pop()
+        if self._fsm_open:
+            self._fsm_jump_to(after)
+        disp_body: list[ast.stmt] = []
+        seen: set[int] = set()
+        for val, bid in sw["cases"]:
+            if val in seen:
+                continue
+            seen.add(val)
+            disp_body.append(
+                ast.If(
+                    test=ast.Compare(
+                        left=self.nm(tmp), ops=[ast.Eq()], comparators=[self.const(val)]
+                    ),
+                    body=self._pc_jump(bid),
+                    orelse=[],
+                )
+            )
+        tail = sw["default"] if sw["default"] is not None else after
+        disp_body.extend(self._pc_jump(tail))
+        self._fsm_blocks[disp] = disp_body
+        self._fsm_sealed[disp] = True
+        self._fsm_open_at(after)
+
+    def _fsm_case(self, node: c_ast.Node, default: bool) -> None:
+        if not self._fsm_sw:
+            self.err("case label outside switch", node)
+        bid = self._fsm_new()
+        sw = self._fsm_sw[-1]
+        if default:
+            if sw["default"] is not None:
+                self.err("multiple default labels", node)
+            sw["default"] = bid
+        else:
+            assert isinstance(node, c_ast.Case)
+            sw["cases"].append((self.const_eval(node.expr), bid))
+        if self._fsm_open:
+            self._fsm_jump_to(bid)
+        self._fsm_open_at(bid)
+        stmts = node.stmts if isinstance(node, (c_ast.Case, c_ast.Default)) else []
+        for s in stmts or []:
+            self._fsm_stmt(s)
+
+    def _fsm_break(self, node: c_ast.Node) -> None:
+        if not self._fsm_brk:
+            self.err("break outside loop", node)
+        self._fsm_ensure()
+        self._fsm_jump_to(self._fsm_brk[-1][1])
+
+    def _fsm_cont(self, node: c_ast.Node) -> None:
+        for kind, _after, cont in reversed(self._fsm_brk):
+            if kind == "loop" and cont is not None:
+                self._fsm_ensure()
+                self._fsm_jump_to(cont)
+                return
+        self.err("continue outside loop", node)
+
     def emit_func(self, fn: c_ast.FuncDef) -> None:
         decl = fn.decl
         name = decl.name
@@ -4003,7 +4688,7 @@ class Compiler:
         if name == "main":
             self.main_py = sym.py
             self.main_params = len(cparams)
-        body = bindings + self.gen_compound(fn.body, fresh=False)
+        body = bindings + self._emit_body(fn)
         if fty.ret.kind != "void" and not self._is_agg(fty.ret) and not self._tail_returns(body):
             body.append(ast.Return(value=self.const(0)))
         if not body:

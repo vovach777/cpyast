@@ -633,6 +633,206 @@
   }
  },
  {
+  "name": "elide_alias",
+  "src": "c/elide_alias.c",
+  "args": [
+   "a"
+  ],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "does not fit",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "elide_viafunc",
+  "src": "c/elide_viafunc.c",
+  "args": [
+   "a"
+  ],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "does not fit",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "elide_viamemcpy",
+  "src": "c/elide_viamemcpy.c",
+  "args": [
+   "a"
+  ],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "does not fit",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "elide_viainput",
+  "src": "c/elide_viainput.c",
+  "args": [
+   "a"
+  ],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "does not fit",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "elide_globalarr",
+  "src": "c/elide_globalarr.c",
+  "args": [
+   "a"
+  ],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "does not fit",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "for_loopvar_after",
+  "src": "c/for_loopvar_after.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/for_loopvar_after.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "for_callmod",
+  "src": "c/for_callmod.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/for_callmod.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "for_ptrbound",
+  "src": "c/for_ptrbound.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/for_ptrbound.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "for_unsigned_down",
+  "src": "c/for_unsigned_down.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/for_unsigned_down.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "for_neg2",
+  "src": "c/for_neg2.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/for_neg2.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_fwd_nested",
+  "src": "c/goto_fwd_nested.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_fwd_nested.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_cleanup",
+  "src": "c/goto_cleanup.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_cleanup.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_backward",
+  "src": "c/goto_backward.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_backward.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_into_loop",
+  "src": "c/goto_into_loop.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_into_loop.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_duff",
+  "src": "c/goto_duff.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_duff.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_recursive",
+  "src": "c/goto_recursive.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_recursive.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_with_for",
+  "src": "c/goto_with_for.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_with_for.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_switch_goto",
+  "src": "c/goto_switch_goto.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_switch_goto.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_undef_label",
+  "src": "c/goto_undef_label.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "nowhere",
+  "expect_rc": "nonzero"
+ },
+ {
   "name": "palic89_typed_enc_noise_63x65",
   "src": "c/palic89_typed_enc_noise_63x65.c",
   "args": [],
