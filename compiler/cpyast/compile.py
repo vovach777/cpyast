@@ -273,6 +273,7 @@ class Compiler:
         self.fit_bits: dict[str, int] = {}
         self.range_bits: dict[str, int] = {}
         self.nonneg: set[str] = set()
+        self.ptr_ge0: set[str] = set()
         self.implicit_warned: set[str] = set()
         # id(expr) → signed width that provably holds it. Memory loads are
         # already the cell width (a 'H' view is 0..65535), so promote() must
@@ -606,6 +607,9 @@ class Compiler:
         return False
 
     def note_stored(self, py: str, ty: Ty, value: ast.expr) -> None:
+        if ty.kind in ("ptr", "arr"):
+            self._note_ptr(py, value)
+            return
         if ty.kind != "int":
             self.nonneg.discard(py)
             self.range_bits.pop(py, None)
@@ -623,6 +627,56 @@ class Compiler:
             self.nonneg.add(py)
         else:
             self.nonneg.discard(py)
+
+    def _note_ptr(self, py: str, value: ast.expr) -> None:
+        if self._base_ge0(value):
+            self.ptr_ge0.add(py)
+        else:
+            self.ptr_ge0.discard(py)
+
+    def _base_ge0(self, expr: ast.expr) -> bool:
+        """True when this pointer value's base_i is proven >= 0.
+
+        One-past-the-end still counts: the element index is >= 0, and a
+        dereference past the end is an IndexError. A walk before the block
+        (padd by a negative count) is not proven.
+        """
+        if isinstance(expr, ast.NamedExpr):
+            return self._base_ge0(expr.value)
+        if isinstance(expr, ast.Name):
+            return expr.id in self.ptr_ge0
+        if (
+            isinstance(expr, ast.Subscript)
+            and isinstance(expr.value, ast.Tuple)
+            and expr.value.elts
+            and isinstance(expr.slice, ast.Constant)
+            and expr.slice.value == -1
+        ):
+            return self._base_ge0(expr.value.elts[-1])
+        if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Attribute):
+            return False
+        attr = expr.func.attr
+        if attr in ("arr", "malloc", "calloc", "cstr", "realloc"):
+            return True
+        if attr == "cast" and expr.args:
+            return self._base_ge0(expr.args[0])
+        if attr == "padd" and len(expr.args) >= 2:
+            k = self._const_int(expr.args[1])
+            return k is not None and k >= 0 and self._base_ge0(expr.args[0])
+        return False
+
+    def _needs_before(self, base: ast.expr, index: ast.expr) -> bool:
+        """ASan: catch mv[negative], which Python treats as the last element.
+
+        Skipped only when both the index and the pointer's base_i are >= 0.
+        A constant index alone is not enough: `p -= 1; *p` has index 0 and
+        base_i == -1.
+        """
+        if not self.asan:
+            return False
+        if self._index_nonneg(index) and self._base_ge0(base):
+            return False
+        return True
 
     def _index_nonneg(self, index: ast.expr) -> bool:
         v = self._const_int(index)
@@ -1450,12 +1504,35 @@ class Compiler:
     def _mv_ok(self, ty: Ty) -> bool:
         return ty.kind == "int" or ty.name == "_Bool"
 
-    def _mv_index(self, base: ast.expr, index: ast.expr) -> ast.expr:
-        return ast.BinOp(
-            left=ast.Attribute(value=base, attr="base_i", ctx=ast.Load()),
-            op=ast.Add(),
-            right=index,
+    def _ix(self, base: ast.expr, index: ast.expr, write: bool) -> ast.expr:
+        """Index expression. A raw memoryview wraps a negative index; a Ptr does not.
+
+        ``neg`` raises for a memoryview and returns the index for a Ptr, which
+        then checks ``o + i`` inside the object. A proven ``index >= 0`` needs
+        neither: ``p[0]`` on a pointer that has walked before the block still
+        faults in ``Ptr.__setitem__``.
+        """
+        if not self.asan or self._index_nonneg(index):
+            return index
+        return ast.IfExp(
+            test=ast.Compare(left=index, ops=[ast.GtE()], comparators=[self.const(0)]),
+            body=index,
+            orelse=self.rt("neg", [base, index, self.const(1 if write else 0)]),
         )
+
+    def _mv_load(self, base: ast.expr, index: ast.expr) -> ast.expr:
+        """p[i]. The block is a memoryview; a moved pointer is a Ptr.
+
+        base and index run once. Sharing those nodes across the guard and the
+        subscript would rerun side effects such as p++.
+        """
+        pre, base = self._bind(base)
+        ipre, index = self._bind(index)
+        pre = pre + ipre
+        acc: ast.expr = ast.Subscript(value=base, slice=self._ix(base, index, False), ctx=ast.Load())
+        if pre:
+            return self.seq(pre + [acc])
+        return acc
 
     def _bind(self, expr: ast.expr) -> tuple[list[ast.expr], ast.expr]:
         """Evaluate expr once. Returns prefix walruses and a pure name or the expr."""
@@ -1463,43 +1540,6 @@ class Compiler:
             return [], expr
         t = self.tmp()
         return [self.walrus(t, expr)], self.nm(t)
-
-    def _mv_load(self, base: ast.expr, index: ast.expr) -> ast.expr:
-        """p.mv[p.base_i + i], or _rt.rd when the view is missing (unaligned).
-
-        base and index run once. Sharing those nodes across the None-check
-        and the subscript would rerun side effects such as p++.
-        """
-        pre, base = self._bind(base)
-        nonneg = self._index_nonneg(index)
-        ipre, index = self._bind(index)
-        pre = pre + ipre
-
-        def idx() -> ast.expr:
-            return ast.BinOp(
-                left=ast.Attribute(value=base, attr="base_i", ctx=ast.Load()),
-                op=ast.Add(),
-                right=index,
-            )
-
-        def mv() -> ast.expr:
-            return ast.Attribute(value=base, attr="mv", ctx=ast.Load())
-
-        acc: ast.expr = ast.Subscript(value=mv(), slice=idx(), ctx=ast.Load())
-        if self.asan and not nonneg:
-            t = self.tmp()
-            acc = ast.IfExp(
-                test=ast.Compare(
-                    left=self.walrus(t, idx()),
-                    ops=[ast.GtE()],
-                    comparators=[self.const(0)],
-                ),
-                body=ast.Subscript(value=mv(), slice=self.nm(t), ctx=ast.Load()),
-                orelse=self.rt("fail", [self.const("out-of-bounds read before the block")]),
-            )
-        if pre:
-            return self.seq(pre + [acc])
-        return acc
 
     def _simple(self, e: ast.expr) -> bool:
         return isinstance(e, (ast.Name, ast.Constant))
@@ -1532,18 +1572,14 @@ class Compiler:
 
     def _mv_store_expr(self, base: ast.expr, index: ast.expr, value: ast.expr) -> ast.expr:
         """Expression form. Hot stores are statements (STORE_SUBSCR)."""
-        if not self._simple(value) or (self.asan and not self._index_nonneg(index)):
+        if not self._simple(value):
             return self.rt("wr", [base, index, value])
         stored = ast.Subscript(
             value=ast.Tuple(
                 elts=[
                     ast.Call(
-                        func=ast.Attribute(
-                            value=ast.Attribute(value=base, attr="mv", ctx=ast.Load()),
-                            attr="__setitem__",
-                            ctx=ast.Load(),
-                        ),
-                        args=[self._mv_index(base, index), value],
+                        func=ast.Attribute(value=base, attr="__setitem__", ctx=ast.Load()),
+                        args=[self._ix(base, index, True), value],
                         keywords=[],
                     ),
                     value,
@@ -1570,38 +1606,22 @@ class Compiler:
 
     def _mv_store_stmts(self, base: ast.expr, index: ast.expr, value: ast.expr) -> list[ast.stmt]:
         stmts: list[ast.stmt] = []
-        slice_expr: ast.expr = self._mv_index(base, index)
-        if self.asan and not self._index_nonneg(index):
-            t = self.tmp()
-            stmts.append(ast.Assign(targets=[self.nm(t, ast.Store())], value=slice_expr))
-            stmts.append(
-                ast.If(
-                    test=ast.Compare(left=self.nm(t), ops=[ast.Lt()], comparators=[self.const(0)]),
-                    body=[
-                        ast.Expr(
-                            value=self.rt(
-                                "fail",
-                                [self.const("out-of-bounds write before the block")],
-                            )
-                        )
-                    ],
-                    orelse=[],
-                )
+        if not self._simple(base):
+            tb = self.tmp()
+            stmts.append(ast.Assign(targets=[self.nm(tb, ast.Store())], value=base))
+            base = self.nm(tb)
+        if not self._simple(index):
+            ti = self.tmp()
+            stmts.append(ast.Assign(targets=[self.nm(ti, ast.Store())], value=index))
+            index = self.nm(ti)
+        return stmts + [
+            ast.Assign(
+                targets=[
+                    ast.Subscript(value=base, slice=self._ix(base, index, True), ctx=ast.Store())
+                ],
+                value=value,
             )
-            slice_expr = self.nm(t)
-        assign = ast.Assign(
-            targets=[
-                ast.Subscript(
-                    value=ast.Attribute(value=base, attr="mv", ctx=ast.Load()),
-                    slice=slice_expr,
-                    ctx=ast.Store(),
-                )
-            ],
-            value=value,
-        )
-        # mv is always a view. A readonly one raises TypeError, which execute()
-        # reports as a write to read-only memory. No per-access branch.
-        return stmts + [assign]
+        ]
 
     def gen_assign_stmts(self, node: c_ast.Assignment) -> list[ast.stmt]:
         lv = self.as_lvalue(node.lvalue)
@@ -1896,11 +1916,25 @@ class Compiler:
             else:
                 self.nonneg.add(sym.py)
 
+    def _forget_ptrs(self, names: set[str]) -> None:
+        """After a join, a pointer written on one path is no longer proven in range."""
+        for name in names:
+            sym = self.scope.lookup(name)
+            if sym is None or sym.py is None:
+                continue
+            if sym.ty.kind in ("ptr", "arr"):
+                self.ptr_ge0.discard(sym.py)
+
     def gen_if(self, node: c_ast.If) -> list[ast.stmt]:
         ce, ct = self.gen_expr(node.cond)
+        saved = set(self.ptr_ge0)
         body = self.as_body(node.iftrue)
+        self.ptr_ge0 = set(saved)
         orelse = self.as_body(node.iffalse) if node.iffalse is not None else []
-        self._widen(self._loop_targets(node.iftrue) | self._loop_targets(node.iffalse))
+        targets = self._loop_targets(node.iftrue) | self._loop_targets(node.iffalse)
+        self.ptr_ge0 = set(saved)
+        self._forget_ptrs(targets)
+        self._widen(targets)
         return self.mark(node) + [
             ast.If(test=self.as_bool(ce, ct), body=body, orelse=orelse)
         ]
@@ -1953,7 +1987,12 @@ class Compiler:
             names |= self._loop_targets(node)
         for name in names:
             sym = self.scope.lookup(name)
-            if sym is None or sym.py is None or sym.ty.kind != "int":
+            if sym is None or sym.py is None:
+                continue
+            if sym.ty.kind in ("ptr", "arr"):
+                self.ptr_ge0.discard(sym.py)
+                continue
+            if sym.ty.kind != "int":
                 continue
             self.range_bits[sym.py] = sym.ty.bits if sym.ty.signed else sym.ty.bits + 1
             if sym.ty.signed:
@@ -2190,6 +2229,7 @@ class Compiler:
             else:
                 n_e = self.const(ty.length)
             stmts.append(ast.Assign(targets=[self.nm(py, ast.Store())], value=self.rt("arr", [n_e, self.const(self.fmt(ty.pointee))])))  # type: ignore[arg-type]
+            self.ptr_ge0.add(py)
             if decl.init is not None:
                 if isinstance(decl.init, c_ast.Constant) and decl.init.type == "string":
                     data = decode_string(decl.init.value) + b"\x00"
@@ -2230,6 +2270,8 @@ class Compiler:
             self.globals_assigned.add(py)
         if ty.kind == "int":
             self.note_stored(py, ty, value)
+        elif ty.kind == "ptr":
+            self._note_ptr(py, value)
         stmts.append(ast.Assign(targets=[self.nm(py, ast.Store())], value=value))
         return stmts
 
