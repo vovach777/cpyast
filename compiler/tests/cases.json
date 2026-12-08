@@ -132,6 +132,26 @@
   "expect_rc": 0
  },
  {
+  "name": "ptr_rel",
+  "src": "c/ptr_rel.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/ptr_rel.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "ptr_cmp_diff",
+  "src": "c/ptr_cmp_diff.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "pointer comparison of different objects",
+  "expect_rc": "nonzero"
+ },
+ {
   "name": "memset_memcpy",
   "src": "c/memset_memcpy.c",
   "args": [],
@@ -347,6 +367,136 @@
   "expect_rc": 0
  },
  {
+  "name": "dowhile",
+  "src": "c/dowhile.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/dowhile.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "multi_decl",
+  "src": "c/multi_decl.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/multi_decl.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "static_local",
+  "src": "c/static_local.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/static_local.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "typedef_misc",
+  "src": "c/typedef_misc.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/typedef_misc.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "ternary_comma",
+  "src": "c/ternary_comma.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/ternary_comma.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_init_scalar_arr",
+  "src": "c/m3_init_scalar_arr.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_init_scalar_arr.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_init_designated",
+  "src": "c/m3_init_designated.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_init_designated.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_struct_basic",
+  "src": "c/m3_struct_basic.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_struct_basic.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_struct_array",
+  "src": "c/m3_struct_array.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_struct_array.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_union_enum",
+  "src": "c/m3_union_enum.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_union_enum.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_switch_basic",
+  "src": "c/m3_switch_basic.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_switch_basic.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_funcptr",
+  "src": "c/m3_funcptr.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_funcptr.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_knr",
+  "src": "c/m3_knr.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_knr.out",
+  "expect_rc": 0
+ },
+ {
   "name": "palic89_typed_enc_noise_63x65",
   "src": "c/palic89_typed_enc_noise_63x65.c",
   "args": [],
@@ -441,25 +591,5 @@
   "standalone": true,
   "expect_out": "c/palic89_codec_c_extreme_80x80.out",
   "expect_rc": 0
- },
- {
-  "name": "ptr_rel",
-  "src": "c/ptr_rel.c",
-  "args": [],
-  "stdin": null,
-  "flags": [],
-  "standalone": false,
-  "expect_out": "c/ptr_rel.out",
-  "expect_rc": 0
- },
- {
-  "name": "ptr_cmp_diff",
-  "src": "c/ptr_cmp_diff.c",
-  "args": [],
-  "stdin": null,
-  "flags": [],
-  "standalone": false,
-  "expect_err": "pointer comparison of different objects",
-  "expect_rc": "nonzero"
  }
 ]

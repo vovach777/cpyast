@@ -234,6 +234,7 @@ class RT:
         self.asan = asan
         self.mlong = 32 if mlong == 32 else 64
         self.live: dict[int, Buf] = {}
+        self.refs: list = [None]
         self.file = "<input>"
         self.line = 1
         RT.current = self
@@ -741,6 +742,8 @@ class RT:
         buf, bo = self._buf_of(p)
         pfmt, ro = self._meta(p)
         use = fmt or pfmt
+        if isinstance(use, int):
+            return self._make(buf, bo + int(k) * int(use), "B", ro)
         es = FMTSZ[use]
         return self._make(buf, bo + int(k) * es, use, ro)
 
@@ -799,6 +802,32 @@ class RT:
             return 1 if diff >= 0 else 0
         self.fail("bad pointer comparison")
         raise AssertionError
+
+    def pstore(self, base: object, off: int, ptr: object) -> int:
+        """Store a pointer into a byte block. The id is little-endian so memcpy keeps it."""
+        buf, bo = self._pair(base)
+        at = bo + int(off)
+        if at < 0 or at + 8 > buf.size:
+            self.fail("out-of-bounds write " + ("before" if at < 0 else "after") + " the block")
+        if ptr == 0 or ptr is None:
+            idx = 0
+        else:
+            self.refs.append(ptr)
+            idx = len(self.refs) - 1
+        buf.raw[at : at + 8] = idx.to_bytes(8, "little")
+        return idx
+
+    def pload(self, base: object, off: int) -> object:
+        buf, bo = self._pair(base)
+        at = bo + int(off)
+        if at < 0 or at + 8 > buf.size:
+            self.fail("out-of-bounds read " + ("before" if at < 0 else "after") + " the block")
+        idx = int.from_bytes(buf.raw[at : at + 8], "little")
+        if idx == 0:
+            return 0
+        if idx >= len(self.refs):
+            self.fail("dangling pointer")
+        return self.refs[idx]
 
     # --- bytes / strings ---------------------------------------------------
 

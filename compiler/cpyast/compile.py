@@ -34,6 +34,9 @@ class Ty:
     params: tuple[Ty, ...] | None = None
     variadic: bool = False
     dim: object | None = None  # C AST dim for VLAs, not compared
+    fields: tuple = ()  # (name, ty, offset) for struct/union
+    size: int = 0
+    align: int = 1
 
     def pretty(self) -> str:
         if self.kind == "void":
@@ -45,6 +48,10 @@ class Ty:
         if self.kind == "arr":
             n = "" if self.length is None else str(self.length)
             return f"{self.pointee.pretty() if self.pointee else '?'}[{n}]"
+        if self.kind == "struct":
+            return "struct " + (self.name or "")
+        if self.kind == "union":
+            return "union " + (self.name or "")
         if self.kind == "func":
             return "function"
         if self.kind == "opaque":
@@ -65,6 +72,13 @@ class Ty:
             )
         if self.kind == "int":
             return ("int", self.signed, self.bits, self.rank, self.name)
+        if self.kind in ("struct", "union"):
+            return (
+                self.kind,
+                self.name,
+                self.size,
+                tuple((n, t.key(), o) for n, t, o in self.fields),
+            )
         return (self.kind, self.name)
 
 
@@ -250,6 +264,8 @@ class Compiler:
         self.trap = trap
         self.asan = asan
         self.typedefs: dict[str, Ty] = {}
+        self.tags: dict[tuple[str, str], Ty] = {}
+        self.anon_i = 0
         self.global_scope = Scope()
         self.scope = self.global_scope
         self.func: str | None = None
@@ -354,9 +370,472 @@ class Compiler:
             if ty.length is None:
                 self.err("sizeof incomplete array")
             return ty.length * self.sizeof(ty.pointee)  # type: ignore[arg-type]
+        if ty.kind in ("struct", "union"):
+            ty = self.resolve(ty)
+            if not ty.fields and ty.size == 0 and ty.name:
+                self.err(f"sizeof incomplete type {ty.pretty()}")
+            return ty.size
         if ty.name == "_Bool":
             return 1
         return max(ty.bits // 8, 1)
+
+    def resolve(self, ty: Ty | None) -> Ty:
+        if ty is None:
+            return self.VOID
+        if ty.kind in ("struct", "union") and ty.name:
+            found = self.tags.get((ty.kind, ty.name))
+            if found is not None:
+                ty = found
+        # A pointer typed while the tag was still incomplete keeps the old
+        # object. The tag table has the finished one; chase one level only.
+        if ty.kind == "ptr" and ty.pointee is not None and ty.pointee.kind in ("struct", "union") and ty.pointee.name:
+            p = self.tags.get((ty.pointee.kind, ty.pointee.name))
+            if p is not None and p is not ty.pointee:
+                return self.pointer(p)
+        if ty.kind == "arr" and ty.pointee is not None and ty.pointee.kind in ("struct", "union") and ty.pointee.name:
+            p = self.tags.get((ty.pointee.kind, ty.pointee.name))
+            if p is not None and p is not ty.pointee:
+                return self.array(p, ty.length, ty.dim)
+        return ty
+
+    def _agg_type(self, kind: str, st: c_ast.Struct | c_ast.Union) -> Ty:
+        name = getattr(st, "name", None)
+        if not getattr(st, "decls", None):
+            if name:
+                found = self.tags.get((kind, name))
+                if found is not None:
+                    return found
+                inc = Ty(kind, name=name, size=0, align=1)
+                self.tags[(kind, name)] = inc
+                return inc
+            return Ty(kind, name="", size=0, align=1)
+        tname = self._tag_name(kind, name)
+        # Register incomplete first so `struct node { struct node *next; }` resolves.
+        self.tags[(kind, tname)] = Ty(kind, name=tname, size=0, align=1)
+        raw: list[tuple[str, Ty]] = []
+        for d in st.decls:
+            if not isinstance(d, c_ast.Decl):
+                self.err("unsupported aggregate member", d)
+            if getattr(d, "bitsize", None) is not None:
+                self.err("bitfields are not in this milestone", d)
+            if not d.name:
+                self.err("unnamed aggregate member is not supported", d)
+            raw.append((d.name, self.type_of(d.type)))
+        size, align, fields = self._layout(kind, raw)
+        done = Ty(kind, name=tname, fields=fields, size=size, align=align)
+        self.tags[(kind, tname)] = done
+        return done
+
+    def _enum_type(self, en: c_ast.Enum) -> Ty:
+        if en.values is None:
+            return self.INT
+        n = -1
+        for e in en.values.enumerators:
+            if e.value is not None:
+                n = self.const_eval(e.value)
+            else:
+                n += 1
+            self.scope.table[e.name] = Sym(e.name, e.name, self.INT, "enum", init=n)
+        return self.INT
+
+    def _is_int(self, ty: Ty) -> bool:
+        return ty.kind == "int" or ty.name == "_Bool"
+
+    def _is_agg(self, ty: Ty) -> bool:
+        return ty.kind in ("struct", "union")
+
+    def _is_zero(self, index: ast.expr | None) -> bool:
+        return isinstance(index, ast.Constant) and index.value == 0
+
+    def _view_fmt(self, ty: Ty | None) -> str:
+        """Element format of a pointer to `ty`. Aggregates stay bytes."""
+        if ty is None:
+            return "B"
+        ty = self.resolve(ty)
+        if ty.kind in ("void", "opaque", "struct", "union"):
+            return "B"
+        if ty.kind in ("func", "ptr"):
+            return "P"
+        if ty.kind == "arr":
+            kind, leaf = self.leaf_info(ty)
+            if kind == "scalar":
+                return self.fmt(leaf)
+            if kind == "ptr":
+                return "P"
+            return "B"
+        if self._is_int(ty):
+            return self.fmt(ty)
+        return "B"
+
+    def _mulc(self, idx: ast.expr, k: int) -> ast.expr:
+        if k == 1:
+            return idx
+        if isinstance(idx, ast.Constant) and isinstance(idx.value, int):
+            return self.const(idx.value * k)
+        return ast.BinOp(left=idx, op=ast.Mult(), right=self.const(k))
+
+    def _padd_bytes(self, base: ast.expr, nbytes: ast.expr) -> ast.expr:
+        if self._is_zero(nbytes):
+            return base
+        return self.rt("padd", [base, nbytes, self.const("B")])
+
+    def _field(self, ty: Ty, fname: str, node: object) -> tuple[Ty, int]:
+        ty = self.resolve(ty)
+        if ty.kind not in ("struct", "union"):
+            self.err(f"member '{fname}' of non-aggregate", node)
+        for n, fty, off in ty.fields:
+            if n == fname:
+                return self.resolve(fty), off
+        self.err(f"no member named '{fname}'", node)
+        raise AssertionError
+
+    def _member_lv(self, base: ast.expr, fty: Ty, off: int) -> LV:
+        fty = self.resolve(fty)
+        if fty.kind == "arr":
+            addr = self._padd_bytes(base, self.const(off))
+            kind, leaf = self.leaf_info(fty)
+            # Scalar and pointer arrays inside a blob are cast so a[i] stays
+            # a plain subscript. Arrays of structs stay a byte pointer.
+            if kind == "scalar":
+                addr = self.rt("cast", [addr, self.const(self.fmt(leaf))])
+            elif kind == "ptr":
+                addr = self.rt("cast", [addr, self.const("P")])
+            return LV("addr", fty, base=addr, index=self.const(0))
+        if self._is_agg(fty):
+            addr = self._padd_bytes(base, self.const(off))
+            return LV("addr", fty, base=addr, index=self.const(0))
+        if fty.kind in ("ptr", "func"):
+            pty = fty if fty.kind == "ptr" else self.pointer(fty)
+            return LV("pref", pty, base=base, index=self.const(off))
+        return LV("byte", fty, base=base, index=self.const(off))
+
+    def _lv_addr(self, lv: LV) -> ast.expr:
+        """Address of the object the lvalue denotes."""
+        if lv.kind == "name":
+            assert lv.py is not None
+            return self.nm(lv.py)
+        if lv.kind == "func":
+            assert lv.base is not None
+            return lv.base
+        assert lv.base is not None
+        if lv.kind == "addr":
+            if self._is_zero(lv.index):
+                return lv.base
+            assert lv.index is not None
+            return self._padd_bytes(lv.base, lv.index)
+        assert lv.index is not None
+        if lv.kind in ("byte", "pref"):
+            return self._padd_bytes(lv.base, lv.index)
+        if self._is_int(lv.ty):
+            return self.rt("padd", [lv.base, lv.index, self.const(self.fmt(lv.ty))])
+        if lv.ty.kind in ("ptr", "func"):
+            return self.rt("padd", [lv.base, lv.index, self.const("P")])
+        return self._padd_bytes(lv.base, lv.index)
+
+    def _index_lv(self, base: ast.expr, bty: Ty, idx: ast.expr, node: object) -> LV:
+        if bty.kind == "arr":
+            bty = self.pointer(bty.pointee)  # type: ignore[arg-type]
+        if bty.kind != "ptr" or bty.pointee is None:
+            self.err("not indexable", node)
+        elem = self.resolve(bty.pointee)
+        if elem.kind in ("void", "opaque"):
+            self.err("cannot index incomplete type", node)
+        if self._is_int(elem) or elem.kind in ("ptr", "func"):
+            et = elem if elem.kind != "func" else self.pointer(elem)
+            return LV("mem", et, base=base, index=idx)
+        if elem.kind == "arr":
+            kind, leaf = self.leaf_info(elem)
+            es = self.sizeof(elem)
+            if kind == "scalar":
+                step = es // max(leaf.bits // 8, 1)
+                addr = self.rt("padd", [base, self._mulc(idx, step), self.const(self.fmt(leaf))])
+            elif kind == "ptr":
+                addr = self.rt("padd", [base, self._mulc(idx, es // 8), self.const("P")])
+            else:
+                addr = self._padd_bytes(base, self._mulc(idx, es))
+            return LV("addr", elem, base=addr, index=self.const(0))
+        es = self.sizeof(elem)
+        return LV("addr", elem, base=self._padd_bytes(base, self._mulc(idx, es)), index=self.const(0))
+
+    def _struct_loc(self, node: c_ast.Node) -> LV:
+        if isinstance(node, c_ast.ID):
+            sym = self.lookup(node.name, node)
+            ty = self.resolve(sym.ty)
+            if not self._is_agg(ty):
+                self.err("member reference base is not a structure or union", node)
+            return LV("addr", ty, py=sym.py, sym=sym, base=self.nm(sym.py), index=self.const(0))
+        if isinstance(node, (c_ast.ArrayRef, c_ast.StructRef, c_ast.UnaryOp)):
+            lv = self.as_lvalue(node)
+            ty = self.resolve(lv.ty)
+            if self._is_agg(ty):
+                if lv.kind == "addr":
+                    return lv
+                return LV("addr", ty, base=self._lv_addr(lv), index=self.const(0))
+        e, t = self.gen_expr(node)
+        t = self.resolve(t)
+        if self._is_agg(t):
+            return LV("addr", t, base=e, index=self.const(0))
+        self.err("member reference base is not a structure or union", node)
+        raise AssertionError
+
+    def _byte_cell(self, base: ast.expr, off: ast.expr, ty: Ty) -> ast.expr:
+        moved = base if self._is_zero(off) else self.rt("padd", [base, off, self.const("B")])
+        return self.rt("cast", [moved, self.const(self.fmt(ty))])
+
+    def _byte_load(self, base: ast.expr, off: ast.expr, ty: Ty) -> ast.expr:
+        return self._mv_load(self._byte_cell(base, off, ty), self.const(0))
+
+    def _byte_store_stmts(self, base: ast.expr, off: ast.expr, ty: Ty, value: ast.expr) -> list[ast.stmt]:
+        return self._mv_store_stmts(self._byte_cell(base, off, ty), self.const(0), value)
+
+    def _byte_store_expr(self, base: ast.expr, off: ast.expr, ty: Ty, value: ast.expr) -> ast.expr:
+        return self._mv_store_expr(self._byte_cell(base, off, ty), self.const(0), value)
+
+    def _storage(self, ty: Ty) -> tuple[str, int, str]:
+        """('flat'|'bytes', count, fmt) for an array or aggregate object."""
+        ty = self.resolve(ty)
+        if self._is_agg(ty):
+            return "bytes", self.sizeof(ty), "B"
+        if ty.kind != "arr":
+            self.err(f"not an object type {ty.pretty()}")
+        kind, leaf = self.leaf_info(ty)
+        if kind == "scalar":
+            return "flat", self.elem_leaves(ty), self.fmt(leaf)
+        if kind == "ptr":
+            return "flat", self.elem_leaves(ty), "P"
+        return "bytes", self.sizeof(ty), "B"
+
+    def _finish_array(self, ty: Ty, init: c_ast.Node | None) -> Ty:
+        if ty.kind != "arr" or ty.length is not None or init is None:
+            return ty
+        n = self._infer_len(init)
+        if n is None:
+            return ty
+        return self.array(ty.pointee, n, None)  # type: ignore[arg-type]
+
+    def _infer_len(self, init: c_ast.Node) -> int | None:
+        if isinstance(init, c_ast.Constant) and init.type == "string":
+            return len(decode_string(init.value)) + 1
+        if not isinstance(init, c_ast.InitList):
+            return None
+        n = 0
+        i = 0
+        for item in init.exprs:
+            if isinstance(item, c_ast.NamedInitializer):
+                i = self._design_index(item.name)
+            n = max(n, i + 1)
+            i += 1
+        return n
+
+    def _design_index(self, names: list) -> int:
+        d = names[0]
+        if isinstance(d, c_ast.Constant) and d.type not in ("string", "char"):
+            return self.const_eval(d)
+        return self.const_eval(d)
+
+    def _init_string(self, addr: ast.expr, ty: Ty, init: c_ast.Constant) -> list[ast.stmt]:
+        data = decode_string(init.value) + b"\x00"
+        n = len(data)
+        if ty.kind == "arr" and ty.length is not None:
+            n = min(n, self.sizeof(ty))
+        blob = data[:n]
+        src = self.rt("cstr", [self.const(blob)])
+        return [ast.Expr(value=self.rt("memcpy", [addr, src, self.const(n)]))]
+
+    def _sub_addr(self, addr: ast.expr, elem: Ty, i: int, scalar_view: bool) -> tuple[ast.expr, bool]:
+        elem = self.resolve(elem)
+        if scalar_view and elem.kind == "arr":
+            kind, leaf = self.leaf_info(elem)
+            if kind == "scalar":
+                step = self.sizeof(elem) // max(leaf.bits // 8, 1)
+                return self.rt("padd", [addr, self.const(i * step), self.const(self.fmt(leaf))]), True
+            if kind == "ptr":
+                return self.rt("padd", [addr, self.const(i * self.elem_leaves(elem)), self.const("P")]), True
+        return self._padd_bytes(addr, self.const(i * self.sizeof(elem))), False
+
+    def _init_into(self, addr: ast.expr, ty: Ty, init: c_ast.Node, scalar_view: bool, node: object) -> list[ast.stmt]:
+        ty = self.resolve(ty)
+        if isinstance(init, c_ast.InitList):
+            if ty.kind == "arr":
+                return self._init_arr(addr, ty, init, scalar_view, node)
+            if self._is_agg(ty):
+                return self._init_fields(addr, ty, init, node)
+            self.err("aggregate initializer for a scalar", node)
+        if ty.kind == "arr" and isinstance(init, c_ast.Constant) and init.type == "string":
+            return self._init_string(addr, ty, init)
+        if self._is_agg(ty):
+            e, t = self.gen_expr(init)
+            if not self._is_agg(t):
+                self.err("structure initializer is not a structure", node)
+            return [ast.Expr(value=self.rt("memcpy", [addr, e, self.const(self.sizeof(ty))]))]
+        self.err("unsupported initializer", node)
+        return []
+
+    def _init_arr(self, addr: ast.expr, ty: Ty, init: c_ast.InitList, scalar_view: bool, node: object) -> list[ast.stmt]:
+        elem = self.resolve(ty.pointee)  # type: ignore[arg-type]
+        stmts: list[ast.stmt] = []
+        i = 0
+        for item in init.exprs:
+            expr: c_ast.Node = item
+            if isinstance(item, c_ast.NamedInitializer):
+                i = self._design_index(item.name)
+                expr = item.expr
+            if isinstance(expr, c_ast.InitList) or (
+                elem.kind == "arr" and isinstance(expr, c_ast.Constant) and expr.type == "string"
+            ):
+                sub, sub_sc = self._sub_addr(addr, elem, i, scalar_view)
+                stmts.extend(self._init_into(sub, elem, expr, sub_sc, expr))
+            elif self._is_agg(elem):
+                sub, _ = self._sub_addr(addr, elem, i, scalar_view)
+                e, t = self.gen_expr(expr)
+                if not self._is_agg(t):
+                    self.err("structure initializer is not a structure", expr)
+                stmts.append(ast.Expr(value=self.rt("memcpy", [sub, e, self.const(self.sizeof(elem))])))
+            else:
+                e, t = self.gen_expr(expr)
+                dst = elem if elem.kind != "func" else self.pointer(elem)
+                val = self.convert(e, t, dst, False, expr)
+                if self._is_int(elem):
+                    val = self.finish_store(elem, val)
+                    if scalar_view:
+                        stmts.extend(self.store_stmts(LV("mem", elem, base=addr, index=self.const(i)), val))
+                    else:
+                        stmts.extend(self._byte_store_stmts(addr, self.const(i * self.sizeof(elem)), elem, val))
+                elif elem.kind in ("ptr", "func"):
+                    if scalar_view:
+                        stmts.append(ast.Expr(value=self.rt("wr", [addr, self.const(i), val])))
+                    else:
+                        stmts.append(ast.Expr(value=self.rt("pstore", [addr, self.const(i * 8), val])))
+                else:
+                    self.err("bad array initializer", expr)
+            i += 1
+        return stmts
+
+    def _init_fields(self, addr: ast.expr, ty: Ty, init: c_ast.InitList, node: object) -> list[ast.stmt]:
+        fields = list(self.resolve(ty).fields)
+        stmts: list[ast.stmt] = []
+        fi = 0
+        for item in init.exprs:
+            expr: c_ast.Node = item
+            if isinstance(item, c_ast.NamedInitializer):
+                d0 = item.name[0]
+                fname = d0.name if isinstance(d0, c_ast.ID) else None
+                if not fname:
+                    self.err("unsupported field designator", item)
+                fi = next((k for k, (n, _, _) in enumerate(fields) if n == fname), -1)
+                if fi < 0:
+                    self.err(f"no member named '{fname}'", item)
+                expr = item.expr
+            if fi >= len(fields):
+                self.err("too many initializers", item)
+            _nm, fty, off = fields[fi]
+            fty = self.resolve(fty)
+            if isinstance(expr, c_ast.InitList) or (
+                fty.kind == "arr" and isinstance(expr, c_ast.Constant) and expr.type == "string"
+            ):
+                sub = self._padd_bytes(addr, self.const(off))
+                scalar = False
+                if fty.kind == "arr":
+                    kind, leaf = self.leaf_info(fty)
+                    if kind == "scalar":
+                        sub = self.rt("cast", [sub, self.const(self.fmt(leaf))])
+                        scalar = True
+                    elif kind == "ptr":
+                        sub = self.rt("cast", [sub, self.const("P")])
+                        scalar = True
+                stmts.extend(self._init_into(sub, fty, expr, scalar, expr))
+            elif self._is_agg(fty):
+                e, t = self.gen_expr(expr)
+                sub = self._padd_bytes(addr, self.const(off))
+                stmts.append(ast.Expr(value=self.rt("memcpy", [sub, e, self.const(self.sizeof(fty))])))
+            elif fty.kind == "arr":
+                self.err("array member needs a brace or string initializer", expr)
+            else:
+                e, t = self.gen_expr(expr)
+                dst = fty if fty.kind != "func" else self.pointer(fty)
+                val = self.convert(e, t, dst, False, expr)
+                if self._is_int(fty):
+                    val = self.finish_store(fty, val)
+                    stmts.extend(self._byte_store_stmts(addr, self.const(off), fty, val))
+                else:
+                    stmts.append(ast.Expr(value=self.rt("pstore", [addr, self.const(off), val])))
+            fi += 1
+        return stmts
+
+    def _as_func(self, ty: Ty, node: object) -> Ty:
+        ty = self.resolve(ty)
+        if ty.kind == "ptr" and ty.pointee is not None:
+            ty = self.resolve(ty.pointee)
+        if ty.kind != "func" or ty.ret is None or ty.params is None:
+            self.err("not a function or function pointer", node)
+        return ty
+
+
+    def align_of(self, ty: Ty) -> int:
+        ty = self.resolve(ty)
+        if ty.kind in ("struct", "union"):
+            return max(ty.align, 1)
+        if ty.kind == "arr":
+            return self.align_of(ty.pointee)  # type: ignore[arg-type]
+        if ty.kind == "ptr" or ty.kind == "func":
+            return 8
+        if ty.name == "_Bool" or ty.bits <= 8:
+            return 1
+        if ty.bits <= 16:
+            return 2
+        if ty.bits <= 32:
+            return 4
+        return 8
+
+    def leaf_info(self, ty: Ty) -> tuple[str, Ty]:
+        """('scalar'|'ptr'|'agg', leaf type) of an array's ultimate element."""
+        ty = self.resolve(ty)
+        if ty.kind == "arr":
+            return self.leaf_info(ty.pointee)  # type: ignore[arg-type]
+        if ty.kind == "ptr" or ty.kind == "func":
+            return "ptr", ty
+        if ty.kind == "int" or ty.name == "_Bool":
+            return "scalar", ty
+        return "agg", ty
+
+    def elem_leaves(self, ty: Ty) -> int:
+        ty = self.resolve(ty)
+        if ty.kind == "arr":
+            if ty.length is None:
+                self.err("array length is not known")
+            return ty.length * self.elem_leaves(ty.pointee)  # type: ignore[arg-type]
+        return 1
+
+    def _tag_name(self, kind: str, name: str | None) -> str:
+        if name:
+            return name
+        self.anon_i += 1
+        return f"__anon{self.anon_i}"
+
+    def _layout(self, kind: str, fields: list[tuple[str, Ty]]) -> tuple[int, int, tuple]:
+        align = 1
+        out: list[tuple] = []
+        if kind == "union":
+            size = 0
+            for name, ty in fields:
+                ty = self.resolve(ty)
+                align = max(align, self.align_of(ty))
+                size = max(size, self.sizeof(ty))
+                out.append((name, ty, 0))
+            if align:
+                size = (size + align - 1) // align * align
+            return size, align, tuple(out)
+        off = 0
+        for name, ty in fields:
+            ty = self.resolve(ty)
+            a = self.align_of(ty)
+            align = max(align, a)
+            off = (off + a - 1) // a * a
+            out.append((name, ty, off))
+            off += self.sizeof(ty)
+        if align:
+            off = (off + align - 1) // align * align
+        return off, align, tuple(out)
 
     # -- diagnostics / ast helpers ------------------------------------------
 
@@ -691,14 +1170,11 @@ class Compiler:
             return self.type_of(node.type)
         if isinstance(node, c_ast.TypeDecl):
             if isinstance(node.type, c_ast.Struct):
-                st = node.type
-                if st.decls:
-                    self.err("struct definitions are not in this milestone (M3)", node)
-                return Ty("opaque", name=st.name or "struct")
+                return self._agg_type("struct", node.type)
             if isinstance(node.type, c_ast.Union):
-                self.err("union is not in this milestone (M3)", node)
+                return self._agg_type("union", node.type)
             if isinstance(node.type, c_ast.Enum):
-                self.err("enum is not in this milestone (M3)", node)
+                return self._enum_type(node.type)
             if isinstance(node.type, c_ast.IdentifierType):
                 return self.names_to_ty(node.type.names, node)
             self.err(f"unsupported type {type(node.type).__name__}", node)
@@ -726,6 +1202,9 @@ class Compiler:
                         continue
                     if self._is_void_param(p):
                         continue
+                    if isinstance(p, c_ast.ID):
+                        params.append(self.INT)
+                        continue
                     pt = self.type_of(p.type if isinstance(p, c_ast.Decl) else p)
                     if pt.kind == "arr":
                         pt = self.pointer(pt.pointee)  # type: ignore[arg-type]
@@ -735,6 +1214,12 @@ class Compiler:
             return Ty("func", ret=ret, params=tuple(params), variadic=variadic, name="function")
         if isinstance(node, c_ast.IdentifierType):
             return self.names_to_ty(node.names, node)
+        if isinstance(node, c_ast.Struct):
+            return self._agg_type("struct", node)
+        if isinstance(node, c_ast.Union):
+            return self._agg_type("union", node)
+        if isinstance(node, c_ast.Enum):
+            return self._enum_type(node)
         self.err(f"unsupported type node {type(node).__name__}", node)
         raise AssertionError
 
@@ -757,6 +1242,7 @@ class Compiler:
         if "float" in names or "double" in names:
             self.err("float/double are not in this milestone", node)
         if "struct" in names or "union" in names or "enum" in names:
+            # pycparser usually hands these as Struct/Union/Enum nodes, not names.
             self.err("struct/union/enum are not in this milestone (M3)", node)
         unsigned = "unsigned" in names
         longs = names.count("long")
@@ -957,8 +1443,16 @@ class Compiler:
             return expr
         if dst.kind == "ptr":
             if src.kind == "ptr":
-                to = dst.pointee or self.VOID
-                return self.rt("cast", [expr, self.const(self.fmt(to))])
+                dto = self.resolve(dst.pointee) if dst.pointee else self.VOID
+                sto = self.resolve(src.pointee) if src.pointee else self.VOID
+                # Function pointers are Python callables, not memory views.
+                if dto.kind == "func" or sto.kind == "func":
+                    return expr
+                df = self._view_fmt(dto)
+                sf = self._view_fmt(sto)
+                if df == sf:
+                    return expr
+                return self.rt("cast", [expr, self.const(df)])
             if src.kind == "int" and isinstance(expr, ast.Constant) and expr.value == 0:
                 return self.const(0)
             self.err(f"cannot convert {src.pretty()} to {dst.pretty()}", node)
@@ -1136,6 +1630,8 @@ class Compiler:
             return self.gen_cast(node)
         if isinstance(node, c_ast.ArrayRef):
             lv = self.as_lvalue(node)
+            if lv.ty.kind in ("arr", "struct", "union"):
+                return self._lv_addr(lv), lv.ty
             return self.load(lv), lv.ty
         if isinstance(node, c_ast.Assignment):
             return self.gen_assign(node)
@@ -1149,7 +1645,10 @@ class Compiler:
                 parts.append(ee)
             return self.seq(parts), ty
         if isinstance(node, c_ast.StructRef):
-            self.err("struct/union members are not in this milestone (M3)", node)
+            lv = self.as_lvalue(node)
+            if lv.ty.kind in ("arr", "struct", "union"):
+                return self._lv_addr(lv), lv.ty
+            return self.load(lv), lv.ty
         self.err(f"unsupported expression {type(node).__name__}", node)
         raise AssertionError
 
@@ -1168,6 +1667,8 @@ class Compiler:
         sym = self.lookup(node.name, node)
         if sym.kind == "builtin" and sym.builtin in ("stdout", "stderr"):
             return self.rt_attr(sym.builtin), sym.ty
+        if sym.kind == "enum":
+            return self.const(int(sym.init)), self.INT
         if sym.kind == "func" or sym.builtin in BUILTIN_FUNCS.values() or sym.name in BUILTIN_FUNCS:
             return self.nm(sym.py), sym.ty
         if sym.escaped and sym.ty.kind == "int":
@@ -1185,10 +1686,12 @@ class Compiler:
             lv = self.as_lvalue(node.expr)
             if lv.kind == "name":
                 self.err("internal: address of a non-escaped scalar", node)
-            assert lv.base is not None and lv.index is not None
-            return self.rt("padd", [lv.base, lv.index, self.const(self.fmt(lv.ty))]), self.pointer(lv.ty)
+            return self._lv_addr(lv), self.pointer(self.resolve(lv.ty))
         if op == "*":
             lv = self.as_lvalue(node)
+            if lv.kind == "func":
+                assert lv.base is not None
+                return lv.base, lv.ty
             return self.load(lv), lv.ty
         if op in ("++", "--", "p++", "p--"):
             return self.gen_inc(node)
@@ -1230,7 +1733,7 @@ class Compiler:
                     ty = self.pointer(ty.pointee)  # type: ignore[arg-type]
                 if ty.kind != "ptr" or ty.pointee is None:
                     self.err("sizeof of non-pointer", node)
-                return self.sizeof(ty.pointee)
+                return self.sizeof(self.resolve(ty.pointee))
         if isinstance(node, c_ast.ArrayRef) and isinstance(node.name, c_ast.ID):
             ty = self.lookup(node.name.name, node).ty
             if ty.kind == "arr":
@@ -1270,21 +1773,40 @@ class Compiler:
             return produced, self.INT
         return produced, ty
 
+    def _ptr_move(self, ptr: ast.expr, idx: ast.expr, pointee: Ty) -> ast.expr:
+        pointee = self.resolve(pointee)
+        if pointee.kind in ("struct", "union", "arr"):
+            return self.rt("padd", [ptr, self._mulc(idx, self.sizeof(pointee)), self.const("B")])
+        return self.rt("padd", [ptr, idx, self.const(self.fmt(pointee))])
+
     def ptr_arith(self, op: str, ae: ast.expr, at: Ty, be: ast.expr, bt: Ty, node: object) -> tuple[ast.expr, Ty]:
         if at.kind == "arr":
             at = self.pointer(at.pointee)  # type: ignore[arg-type]
         if bt.kind == "arr":
             bt = self.pointer(bt.pointee)  # type: ignore[arg-type]
         if op == "+" and at.kind == "ptr" and bt.kind == "int":
-            return self.rt("padd", [ae, self.index_expr(be, bt), self.const(self.fmt(at.pointee))]), at  # type: ignore[arg-type]
+            return self._ptr_move(ae, self.index_expr(be, bt), at.pointee), at  # type: ignore[arg-type]
         if op == "+" and bt.kind == "ptr" and at.kind == "int":
-            return self.rt("padd", [be, self.index_expr(ae, at), self.const(self.fmt(bt.pointee))]), bt  # type: ignore[arg-type]
+            return self._ptr_move(be, self.index_expr(ae, at), bt.pointee), bt  # type: ignore[arg-type]
         if op == "-" and at.kind == "ptr" and bt.kind == "int":
             idx = self.index_expr(be, bt)
             neg = ast.UnaryOp(op=ast.USub(), operand=idx)
-            return self.rt("padd", [ae, neg, self.const(self.fmt(at.pointee))]), at  # type: ignore[arg-type]
+            return self._ptr_move(ae, neg, at.pointee), at  # type: ignore[arg-type]
         if op == "-" and at.kind == "ptr" and bt.kind == "ptr":
-            return self.rt("psub", [ae, be]), self.LONG
+            diff = self.rt("psub", [ae, be])
+            # psub divides by the view's element size. A byte view of a
+            # struct pointer still has to count elements, not bytes.
+            scale = 1
+            pe = self.resolve(at.pointee) if at.pointee else self.VOID
+            if pe.kind not in ("void", "func"):
+                want = self.sizeof(pe) if pe.kind != "arr" else self.sizeof(pe)
+                view = self._view_fmt(pe)
+                got = {"b": 1, "B": 1, "h": 2, "H": 2, "i": 4, "I": 4, "q": 8, "Q": 8, "P": 8}.get(view, 1)
+                if got and want != got:
+                    scale = want // got
+            if scale != 1:
+                diff = ast.BinOp(left=diff, op=ast.FloorDiv(), right=self.const(scale))
+            return diff, self.LONG
         self.err("invalid pointer arithmetic", node)
         raise AssertionError
 
@@ -1461,20 +1983,28 @@ class Compiler:
     def as_lvalue(self, node: c_ast.Node) -> LV:
         if isinstance(node, c_ast.ID):
             sym = self.lookup(node.name, node)
-            if sym.ty.kind == "arr":
+            ty = self.resolve(sym.ty)
+            if ty.kind == "arr":
                 self.err("array is not assignable", node)
-            if sym.ty.kind == "func":
+            if ty.kind == "func":
                 self.err("function is not assignable", node)
-            if sym.escaped and sym.ty.kind == "int":
-                return LV("mem", sym.ty, py=sym.py, sym=sym, base=self.nm(sym.py), index=self.const(0))
-            return LV("name", sym.ty, py=sym.py, sym=sym)
+            if self._is_agg(ty):
+                return LV("addr", ty, py=sym.py, sym=sym, base=self.nm(sym.py), index=self.const(0))
+            if sym.escaped and ty.kind == "int":
+                return LV("mem", ty, py=sym.py, sym=sym, base=self.nm(sym.py), index=self.const(0))
+            return LV("name", ty, py=sym.py, sym=sym)
         if isinstance(node, c_ast.UnaryOp) and node.op == "*":
             e, t = self.gen_expr(node.expr)
             if t.kind != "ptr" or t.pointee is None:
                 self.err("not a pointer", node)
-            if t.pointee.kind in ("void", "opaque"):
+            pointee = self.resolve(t.pointee)
+            if pointee.kind == "func":
+                return LV("func", pointee, base=e, index=self.const(0))
+            if pointee.kind in ("void", "opaque"):
                 self.err(f"cannot dereference {t.pretty()}", node)
-            return LV("mem", t.pointee, base=e, index=self.const(0))
+            if pointee.kind in ("struct", "union", "arr"):
+                return LV("addr", pointee, base=e, index=self.const(0))
+            return LV("mem", pointee, base=e, index=self.const(0))
         if isinstance(node, c_ast.ArrayRef):
             be, bt = self.gen_expr(node.name)
             ie, it = self.gen_expr(node.subscript)
@@ -1484,11 +2014,26 @@ class Compiler:
                 it = self.pointer(it.pointee)  # type: ignore[arg-type]
             if bt.kind != "ptr" and it.kind == "ptr":
                 be, ie, bt, it = ie, be, it, bt
-            if bt.kind != "ptr" or bt.pointee is None:
-                self.err("not indexable", node)
-            if bt.pointee.kind in ("void", "opaque"):
-                self.err("cannot index incomplete type", node)
-            return LV("mem", bt.pointee, base=be, index=self.index_expr(ie, it))
+            return self._index_lv(be, bt, self.index_expr(ie, it), node)
+        if isinstance(node, c_ast.StructRef):
+            fname = node.field.name if isinstance(node.field, c_ast.ID) else str(node.field)
+            if node.type == "->":
+                be, bt = self.gen_expr(node.name)
+                if bt.kind == "arr":
+                    bt = self.pointer(bt.pointee)  # type: ignore[arg-type]
+                if bt.kind != "ptr" or bt.pointee is None:
+                    self.err("member reference is not a pointer", node)
+                sty = self.resolve(bt.pointee)
+                if not self._is_agg(sty):
+                    self.err("member reference is not a pointer to a structure", node)
+                base = be
+                if self._view_fmt(bt.pointee) != "B":
+                    base = self.rt("cast", [base, self.const("B")])
+                fty, off = self._field(sty, fname, node)
+                return self._member_lv(base, fty, off)
+            loc = self._struct_loc(node.name)
+            fty, off = self._field(loc.ty, fname, node)
+            return self._member_lv(self._lv_addr(loc), fty, off)
         self.err("not an lvalue", node)
         raise AssertionError
 
@@ -1507,7 +2052,22 @@ class Compiler:
         if lv.kind == "name":
             assert lv.py is not None
             return self.nm(lv.py)
+        if lv.kind == "func":
+            assert lv.base is not None
+            return lv.base
+        if lv.kind == "addr":
+            return self._lv_addr(lv)
+        if lv.kind == "pref":
+            assert lv.base is not None and lv.index is not None
+            return self.rt("pload", [lv.base, lv.index])
+        if lv.kind == "byte":
+            assert lv.base is not None and lv.index is not None
+            return self._tag_load(self._byte_load(lv.base, lv.index, lv.ty), lv.ty)
         assert lv.base is not None and lv.index is not None
+        if lv.ty.kind in ("ptr", "func", "arr", "struct", "union"):
+            if lv.ty.kind in ("arr", "struct", "union"):
+                return self._lv_addr(lv)
+            return self._mv_load(lv.base, lv.index)
         if self._mv_ok(lv.ty):
             return self._tag_load(self._mv_load(lv.base, lv.index), lv.ty)
         return self._tag_load(self.rt("rd", [lv.base, lv.index]), lv.ty)
@@ -1556,7 +2116,8 @@ class Compiler:
         return isinstance(e, (ast.Name, ast.Constant))
 
     def store(self, lv: LV, value: ast.expr) -> ast.expr:
-        value = self.finish_store(lv.ty, value)
+        if self._is_int(lv.ty):
+            value = self.finish_store(lv.ty, value)
         if lv.kind == "name" and lv.py is not None:
             self.note_stored(lv.py, lv.ty, value)
         if lv.kind == "name":
@@ -1564,6 +2125,18 @@ class Compiler:
             if lv.sym.kind in ("global", "static"):
                 self.globals_assigned.add(lv.py)
             return self.walrus(lv.py, value)
+        if lv.kind == "pref":
+            assert lv.base is not None and lv.index is not None
+            if self._simple(value):
+                return self.seq([self.rt("pstore", [lv.base, lv.index, value]), value])
+            t = self.tmp()
+            return self.seq([self.walrus(t, value), self.rt("pstore", [lv.base, lv.index, self.nm(t)]), self.nm(t)])
+        if lv.kind == "byte":
+            assert lv.base is not None and lv.index is not None
+            return self._byte_store_expr(lv.base, lv.index, lv.ty, value)
+        if lv.kind == "addr":
+            n = self.sizeof(self.resolve(lv.ty))
+            return self.rt("memcpy", [self._lv_addr(lv), value, self.const(n)])
         assert lv.base is not None and lv.index is not None
         parts: list[ast.expr] = []
         base, index = lv.base, lv.index
@@ -1603,13 +2176,23 @@ class Compiler:
         return stored
 
     def store_stmts(self, lv: LV, value: ast.expr) -> list[ast.stmt]:
-        value = self.finish_store(lv.ty, value)
+        if self._is_int(lv.ty):
+            value = self.finish_store(lv.ty, value)
         if lv.kind == "name":
             assert lv.py is not None and lv.sym is not None
             self.note_stored(lv.py, lv.ty, value)
             if lv.sym.kind in ("global", "static"):
                 self.globals_assigned.add(lv.py)
             return [ast.Assign(targets=[self.nm(lv.py, ast.Store())], value=value)]
+        if lv.kind == "pref":
+            assert lv.base is not None and lv.index is not None
+            return [ast.Expr(value=self.rt("pstore", [lv.base, lv.index, value]))]
+        if lv.kind == "byte":
+            assert lv.base is not None and lv.index is not None
+            return self._byte_store_stmts(lv.base, lv.index, lv.ty, value)
+        if lv.kind == "addr":
+            n = self.sizeof(self.resolve(lv.ty))
+            return [ast.Expr(value=self.rt("memcpy", [self._lv_addr(lv), value, self.const(n)]))]
         assert lv.base is not None and lv.index is not None
         if not self._mv_ok(lv.ty):
             return [ast.Expr(value=self.rt("wr", [lv.base, lv.index, value]))]
@@ -1636,6 +2219,15 @@ class Compiler:
 
     def gen_assign_stmts(self, node: c_ast.Assignment) -> list[ast.stmt]:
         lv = self.as_lvalue(node.lvalue)
+        if self._is_agg(lv.ty):
+            if node.op != "=":
+                self.err("compound assignment of a structure", node)
+            pinned, base_e, idx_e = self.pin(lv)
+            rhs, rt = self.gen_expr(node.rvalue)
+            if not self._is_agg(rt):
+                self.err("assignment from a non-structure", node)
+            use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e)
+            return [ast.Expr(value=p) for p in pinned] + self.store_stmts(use, rhs)
         pinned, base_e, idx_e = self.pin(lv)
         stmts: list[ast.stmt] = [ast.Expr(value=p) for p in pinned]
         rhs, rt = self.gen_expr(node.rvalue)
@@ -1656,6 +2248,12 @@ class Compiler:
         pinned, base_e, idx_e = self.pin(lv)
         rhs, rt = self.gen_expr(node.rvalue)
         use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e)
+        if self._is_agg(lv.ty):
+            if node.op != "=":
+                self.err("compound assignment of a structure", node)
+            if not self._is_agg(rt):
+                self.err("assignment from a non-structure", node)
+            return self.seq(pinned + [self.store(use, rhs)]), lv.ty
         if node.op == "=":
             val = self.convert(rhs, rt, lv.ty, False, node)
             return self.seq(pinned + [self.store(use, val)]), lv.ty
@@ -1722,21 +2320,28 @@ class Compiler:
 
     def gen_call(self, node: c_ast.FuncCall) -> tuple[ast.expr, Ty]:
         args = list(node.args.exprs) if node.args else []
-        if not isinstance(node.name, c_ast.ID):
-            self.err("function pointers are not in this milestone (M3)", node)
-        sym = self.lookup(node.name.name, node)
-        if sym.name in BUILTIN_FUNCS or sym.builtin:
-            meth = BUILTIN_FUNCS.get(sym.name) or sym.builtin
-            assert meth
-            return self.gen_builtin(meth, args, node)
-        if sym.kind != "func" and sym.ty.kind != "func":
-            self.err(f"'{sym.name}' is not a function", node)
-        fty = sym.ty
+        if isinstance(node.name, c_ast.ID):
+            sym = self.lookup(node.name.name, node)
+            if sym.name in BUILTIN_FUNCS or sym.builtin:
+                meth = BUILTIN_FUNCS.get(sym.name) or sym.builtin
+                assert meth
+                return self.gen_builtin(meth, args, node)
+            if sym.kind == "func" or sym.ty.kind == "func":
+                return self._call_func(self.nm(sym.py), sym.ty, args, node, sym.name)
+            callee: ast.expr = self.nm(sym.py)
+            cty = sym.ty
+        else:
+            callee, cty = self.gen_expr(node.name)
+        fty = self._as_func(cty, node)
+        return self._call_func(callee, fty, args, node, None)
+
+    def _call_func(self, callee: ast.expr, fty: Ty, args: list, node: object, name: str | None) -> tuple[ast.expr, Ty]:
         assert fty.ret is not None and fty.params is not None
+        who = name or "function"
         if not fty.variadic and len(args) != len(fty.params):
-            self.err(f"'{sym.name}' expects {len(fty.params)} arguments, got {len(args)}", node)
+            self.err(f"'{who}' expects {len(fty.params)} arguments, got {len(args)}", node)
         if fty.variadic and len(args) < len(fty.params):
-            self.err(f"too few arguments to '{sym.name}'", node)
+            self.err(f"too few arguments to '{who}'", node)
         call_args: list[ast.expr] = []
         for i, a in enumerate(args):
             e, t = self.gen_expr(a)
@@ -1744,7 +2349,7 @@ class Compiler:
                 call_args.append(self.convert(e, t, fty.params[i], False, a))
             else:
                 call_args.append(self.vararg(e, t))
-        return ast.Call(func=self.nm(sym.py), args=call_args, keywords=[]), fty.ret
+        return ast.Call(func=callee, args=call_args, keywords=[]), fty.ret
 
     def vararg(self, e: ast.expr, t: Ty) -> ast.expr:
         if t.kind == "ptr":
@@ -1882,7 +2487,7 @@ class Compiler:
         if isinstance(node, c_ast.For):
             return self.gen_for(node)
         if isinstance(node, c_ast.Switch):
-            self.err("switch is not in this milestone (M3)", node)
+            return self.gen_switch(node)
         if isinstance(node, c_ast.Goto) or isinstance(node, c_ast.Label):
             self.err("goto is not in this milestone (M3)", node)
         if isinstance(node, c_ast.Return):
@@ -1894,7 +2499,7 @@ class Compiler:
         if isinstance(node, c_ast.EmptyStatement):
             return []
         if isinstance(node, c_ast.Case) or isinstance(node, c_ast.Default):
-            self.err("switch is not in this milestone (M3)", node)
+            self.err("case label outside switch", node)
         if isinstance(node, c_ast.Assignment):
             return self.mark(node) + self.gen_assign_stmts(node)
         # expression statement
@@ -1957,9 +2562,15 @@ class Compiler:
         return stmts or [ast.Pass()]
 
     def _body_flow(self, node: c_ast.Node | None) -> tuple[bool, bool]:
-        """break/continue in this statement, not inside a nested loop."""
-        if node is None or isinstance(node, (c_ast.While, c_ast.DoWhile, c_ast.For, c_ast.Switch)):
+        """break/continue in this statement, not inside a nested loop.
+
+        A switch does not swallow `continue`: that continues the enclosing
+        loop. `break` inside the switch does not break the loop.
+        """
+        if node is None or isinstance(node, (c_ast.While, c_ast.DoWhile, c_ast.For)):
             return False, False
+        if isinstance(node, c_ast.Switch):
+            return False, self._switch_continues(node)
         br = isinstance(node, c_ast.Break)
         co = isinstance(node, c_ast.Continue)
         for _name, child in node.children():
@@ -1967,6 +2578,16 @@ class Compiler:
             br = br or b2
             co = co or c2
         return br, co
+
+    def _switch_continues(self, node: c_ast.Node) -> bool:
+        if isinstance(node, (c_ast.While, c_ast.DoWhile, c_ast.For)):
+            return False
+        if isinstance(node, c_ast.Continue):
+            return True
+        for _, ch in node.children():
+            if self._switch_continues(ch):
+                return True
+        return False
 
     def _not(self, test: ast.expr) -> ast.expr:
         return ast.UnaryOp(op=ast.Not(), operand=test)
@@ -2114,21 +2735,127 @@ class Compiler:
         pre.append(ast.Assign(targets=[self.nm(flag, ast.Store())], value=self.const(False)))
         return pre + [outer]
 
+    def _case_in_loop(self, node: c_ast.Node | None, in_loop: bool) -> None:
+        if node is None:
+            return
+        if isinstance(node, (c_ast.While, c_ast.DoWhile, c_ast.For)):
+            in_loop = True
+        if in_loop and isinstance(node, (c_ast.Case, c_ast.Default)):
+            self.err("case label inside a loop", node)
+        for _, ch in node.children():
+            self._case_in_loop(ch, in_loop)
+
+    def gen_switch(self, node: c_ast.Switch) -> list[ast.stmt]:
+        # `continue` must reach the enclosing loop, so the switch is not a
+        # Python loop. `break` clears a run flag; each following statement is
+        # its own `if run` so the rest of the case is skipped.
+        self._case_in_loop(node.stmt, False)
+        ce, ct = self.gen_expr(node.cond)
+        ce, ct = self.promote(ce, ct)
+        if ct.kind != "int":
+            self.err("switch quantity is not an integer", node)
+        cond = self.tmp()
+        run = self.tmp()
+        labels: list[int] = []
+
+        def walk_labels(n: c_ast.Node) -> None:
+            if isinstance(n, c_ast.Case):
+                labels.append(self.const_eval(n.expr))
+                for s in n.stmts or []:
+                    walk_labels(s)
+            elif isinstance(n, (c_ast.Default, c_ast.Compound)):
+                kids = n.stmts if isinstance(n, c_ast.Default) else (n.block_items or [])
+                for s in kids or []:
+                    walk_labels(s)
+
+        walk_labels(node.stmt)
+        pre = [
+            ast.Assign(targets=[self.nm(cond, ast.Store())], value=ce),
+            ast.Assign(targets=[self.nm(run, ast.Store())], value=self.const(False)),
+        ]
+        matched: str | None = None
+        if labels:
+            cmp: ast.expr | None = None
+            for lab in labels:
+                one = ast.Compare(left=self.nm(cond), ops=[ast.Eq()], comparators=[self.const(lab)])
+                cmp = one if cmp is None else ast.BoolOp(op=ast.Or(), values=[cmp, one])
+            matched = self.tmp()
+            pre.append(ast.Assign(targets=[self.nm(matched, ast.Store())], value=cmp))
+        body: list[ast.stmt] = []
+        self.loops.append(("switch", run))
+
+        def emit(n: c_ast.Node) -> None:
+            if isinstance(n, c_ast.Compound):
+                self.push()
+                for it in n.block_items or []:
+                    emit(it)
+                self.pop()
+                return
+            if isinstance(n, c_ast.Case):
+                body.append(
+                    ast.If(
+                        test=ast.Compare(
+                            left=self.nm(cond),
+                            ops=[ast.Eq()],
+                            comparators=[self.const(self.const_eval(n.expr))],
+                        ),
+                        body=[ast.Assign(targets=[self.nm(run, ast.Store())], value=self.const(True))],
+                        orelse=[],
+                    )
+                )
+                for s in n.stmts or []:
+                    emit(s)
+                return
+            if isinstance(n, c_ast.Default):
+                test: ast.expr = (
+                    ast.UnaryOp(op=ast.Not(), operand=self.nm(matched)) if matched else self.const(True)
+                )
+                body.append(
+                    ast.If(
+                        test=test,
+                        body=[ast.Assign(targets=[self.nm(run, ast.Store())], value=self.const(True))],
+                        orelse=[],
+                    )
+                )
+                for s in n.stmts or []:
+                    emit(s)
+                return
+            if isinstance(n, c_ast.Break):
+                body.append(ast.Assign(targets=[self.nm(run, ast.Store())], value=self.const(False)))
+                return
+            for s in self.gen_stmt(n):
+                body.append(ast.If(test=self.nm(run), body=[s], orelse=[]))
+
+        if isinstance(node.stmt, c_ast.Compound):
+            self.push()
+            for it in node.stmt.block_items or []:
+                emit(it)
+            self.pop()
+        else:
+            emit(node.stmt)
+        self.loops.pop()
+        return self.mark(node) + pre + (body or [ast.Pass()])
+
     def emit_jump(self, kind: str, node: object) -> list[ast.stmt]:
         if not self.loops:
             self.err(f"{kind} outside loop", node)
-        top = self.loops[-1]
-        if top == "py":
-            return [ast.Break() if kind == "break" else ast.Continue()]
-        if isinstance(top, tuple) and top[0] == "inner":
-            if kind == "continue":
-                return [ast.Break()]
-            flag = top[1]
-            return [
-                ast.Assign(targets=[self.nm(flag, ast.Store())], value=self.const(True)),
-                ast.Break(),
-            ]
-        self.err("internal: bad loop", node)
+        for i in range(len(self.loops) - 1, -1, -1):
+            top = self.loops[i]
+            if isinstance(top, tuple) and top[0] == "switch":
+                if kind == "break":
+                    return [ast.Assign(targets=[self.nm(top[1], ast.Store())], value=self.const(False))]
+                continue
+            if top == "py":
+                return [ast.Break() if kind == "break" else ast.Continue()]
+            if isinstance(top, tuple) and top[0] == "inner":
+                if kind == "continue":
+                    return [ast.Break()]
+                flag = top[1]
+                return [
+                    ast.Assign(targets=[self.nm(flag, ast.Store())], value=self.const(True)),
+                    ast.Break(),
+                ]
+        self.err(f"{kind} outside loop", node)
         return []
 
     def enter_loop(self) -> int:
@@ -2201,7 +2928,7 @@ class Compiler:
         if "typedef" in storage:
             self.typedefs[decl.name] = self.type_of(decl.type)
             return []
-        ty = self.type_of(decl.type)
+        ty = self._finish_array(self.type_of(decl.type), decl.init)
         name = decl.name
         if name is None:
             return []
@@ -2228,26 +2955,35 @@ class Compiler:
         return self.init_stmts(sym, decl, static=False)
 
     def init_stmts(self, sym: Sym, decl: c_ast.Decl, static: bool) -> list[ast.stmt]:
-        ty = sym.ty
+        ty = self.resolve(sym.ty)
         py = sym.py
         stmts: list[ast.stmt] = []
-        if ty.kind == "arr":
-            if ty.length is None:
-                if ty.dim is None:
-                    self.err(f"array '{sym.name}' has unknown size", decl)
-                n_e, n_t = self.gen_expr(ty.dim)  # type: ignore[arg-type]
-                n_e = self.index_expr(n_e, n_t)
-            else:
-                n_e = self.const(ty.length)
-            stmts.append(ast.Assign(targets=[self.nm(py, ast.Store())], value=self.rt("arr", [n_e, self.const(self.fmt(ty.pointee))])))  # type: ignore[arg-type]
+        if ty.kind == "arr" and ty.length is None and ty.dim is not None:
+            n_e, n_t = self.gen_expr(ty.dim)  # type: ignore[arg-type]
+            n_e = self.index_expr(n_e, n_t)
+            stmts.append(
+                ast.Assign(
+                    targets=[self.nm(py, ast.Store())],
+                    value=self.rt("arr", [n_e, self.const(self.fmt(ty.pointee))]),  # type: ignore[arg-type]
+                )
+            )
+            self.ptr_ge0.add(py)
+            if static or sym.kind == "global":
+                self.globals_assigned.add(py)
+            return stmts
+        if ty.kind == "arr" or self._is_agg(ty):
+            if ty.kind == "arr" and ty.length is None:
+                self.err(f"array '{sym.name}' has unknown size", decl)
+            how, count, fmt = self._storage(ty)
+            stmts.append(
+                ast.Assign(
+                    targets=[self.nm(py, ast.Store())],
+                    value=self.rt("arr", [self.const(count), self.const(fmt)]),
+                )
+            )
             self.ptr_ge0.add(py)
             if decl.init is not None:
-                if isinstance(decl.init, c_ast.Constant) and decl.init.type == "string":
-                    data = decode_string(decl.init.value) + b"\x00"
-                    src = self.rt("cstr", [self.const(data)])
-                    stmts.append(ast.Expr(self.rt("memcpy", [self.nm(py), src, self.const(len(data))])))
-                else:
-                    self.err("aggregate initializers are not in this milestone (M3)", decl)
+                stmts.extend(self._init_into(self.nm(py), ty, decl.init, how == "flat", decl))
             if static or sym.kind == "global":
                 self.globals_assigned.add(py)
             return stmts
@@ -2267,7 +3003,7 @@ class Compiler:
             return stmts
         if decl.init is not None:
             if isinstance(decl.init, c_ast.InitList):
-                self.err("aggregate initializers are not in this milestone (M3)", decl)
+                self.err("aggregate initializer for a scalar", decl)
             if isinstance(decl.init, c_ast.Constant) and decl.init.type == "string" and ty.kind == "ptr":
                 data = decode_string(decl.init.value) + b"\x00"
                 value: ast.expr = self.rt("cstr", [self.const(data)])
@@ -2439,11 +3175,14 @@ class Compiler:
             self.register_proto(decl)
             return
         name = decl.name
+        if not name:
+            self.type_of(decl.type)
+            return
         if name in BUILTIN_OBJS or name in BUILTIN_FUNCS:
             if name in BUILTIN_FUNCS and name not in self.global_scope.table:
                 self._reg_builtin_func(name, decl)
             return
-        ty = self.type_of(decl.type)
+        ty = self._finish_array(self.type_of(decl.type), decl.init)
         existing = self.global_scope.here(name) if name else None
         if existing is None:
             py = self.fresh(name)
@@ -2508,6 +3247,8 @@ class Compiler:
         if "typedef" in storage or isinstance(decl.type, c_ast.FuncDecl):
             return
         name = decl.name
+        if not name:
+            return
         if name in BUILTIN_OBJS or name in BUILTIN_FUNCS:
             return
         sym = self.global_scope.here(name)
@@ -2556,6 +3297,27 @@ class Compiler:
                 cparams.append(p)
         if variadic and name not in BUILTIN_FUNCS:
             self.err("variadic functions are only the builtin printf family", decl)
+        if cparams and fn.param_decls and all(isinstance(p, c_ast.ID) for p in cparams):
+            by = {d.name: d for d in fn.param_decls if isinstance(d, c_ast.Decl) and d.name}
+            new_params: list[Ty] = []
+            new_nodes = []
+            for p in cparams:
+                d = by.get(p.name)
+                if d is None:
+                    new_params.append(self.INT)
+                    new_nodes.append(p)
+                    continue
+                pt = self.type_of(d.type)
+                if pt.kind == "arr":
+                    pt = self.pointer(pt.pointee)  # type: ignore[arg-type]
+                if pt.kind == "func":
+                    pt = self.pointer(pt)
+                new_params.append(pt)
+                new_nodes.append(d)
+            fty = Ty("func", ret=fty.ret, params=tuple(new_params), variadic=False, name="function")
+            sym.ty = fty
+            self.func_ret = fty.ret
+            cparams = new_nodes
         py_args: list[ast.arg] = []
         bindings: list[ast.stmt] = []
         assert fty.params is not None
