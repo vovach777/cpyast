@@ -497,6 +497,142 @@
   "expect_rc": 0
  },
  {
+  "name": "m3_struct_byval",
+  "src": "c/m3_struct_byval.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_struct_byval.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_struct_byval_arr",
+  "src": "c/m3_struct_byval_arr.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_struct_byval_arr.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_init_brace_elision",
+  "src": "c/m3_init_brace_elision.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_init_brace_elision.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_nested",
+  "src": "c/m3_nested.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_nested.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_ptrarith_struct",
+  "src": "c/m3_ptrarith_struct.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_ptrarith_struct.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_switch_more",
+  "src": "c/m3_switch_more.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_switch_more.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_union_ptr",
+  "src": "c/m3_union_ptr.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_union_ptr.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_struct_padding",
+  "src": "c/m3_struct_padding.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/m3_struct_padding.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "m3_struct_asan",
+  "src": "c/m3_struct_asan.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "after the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "lib_offsetof",
+  "src": "c/lib_offsetof.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/lib_offsetof.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "lib_qsort",
+  "src": "c/lib_qsort.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/lib_qsort.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "for_semantics",
+  "src": "c/for_semantics.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/for_semantics.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "for_canonical_perf",
+  "src": "c/for_canonical_perf.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/for_canonical_perf.out",
+  "expect_rc": 0,
+  "py_min": {
+   "in range(": 3
+  },
+  "py_max": {
+   "_rt.neg": 0
+  }
+ },
+ {
   "name": "palic89_typed_enc_noise_63x65",
   "src": "c/palic89_typed_enc_noise_63x65.c",
   "args": [],

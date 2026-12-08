@@ -103,6 +103,7 @@ void exit(int status);
 void abort(void);
 int rand(void);
 void srand(unsigned int seed);
+void qsort(void *base, unsigned long nmemb, unsigned long size, int (*compar)(const void *, const void *));
 #define NULL 0
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
@@ -129,6 +130,7 @@ char *strstr(const char *h, const char *n);
 typedef unsigned long size_t;
 typedef long ptrdiff_t;
 #define NULL 0
+#define offsetof(t, m) ((size_t)&(((t *)0)->m))
 """,
         "stdbool.h": """
 #define true 1

@@ -47,6 +47,11 @@ def check(c, rc, out, err):
     return None
 
 
+try:
+    import pycparser; _pv = pycparser.__version__
+except Exception:
+    _pv = 'missing'
+print('python %s, pycparser %s' % (sys.version.split()[0], _pv))
 cases = json.load(open(os.path.join(HERE, 'cases.json')))
 ok = total = 0
 tmp = tempfile.mkdtemp(prefix='cpyast_suite_')
@@ -54,11 +59,34 @@ for c in cases:
     if flt and flt not in c['name']:
         continue
     variants = [('run', [sys.executable, CPY, '--run', *c['flags'], c['src'], '--', *c['args']])]
+    if c.get('py_min') or c.get('py_max'):
+        variants.append(('codegen', None, os.path.join(tmp, c['name'] + '_cg.py')))
     if c.get('standalone'):
         py = os.path.join(tmp, c['name'] + '.py')
         variants.append(('-o', None, py))
     for v in variants:
         total += 1
+        if v[0] == 'codegen':
+            r = subprocess.run([sys.executable, CPY, *c['flags'], c['src'], '-o', v[2]],
+                               capture_output=True, cwd=HERE, stdin=subprocess.DEVNULL)
+            bad = None
+            if r.returncode != 0:
+                bad = 'compile -o failed: %r' % r.stderr.decode()[:120]
+            else:
+                code = open(v[2]).read()
+                for sub, k in (c.get('py_min') or {}).items():
+                    if code.count(sub) < k:
+                        bad = 'generated .py has %d x %r, need >= %d' % (code.count(sub), sub, k)
+                for sub, k in (c.get('py_max') or {}).items():
+                    if code.count(sub) > k:
+                        bad = 'generated .py has %d x %r, need <= %d' % (code.count(sub), sub, k)
+            name = c['name'] + ' [codegen]'
+            if bad:
+                print('FAIL %-40s %s' % (name, bad))
+            else:
+                ok += 1
+                print('ok   %s' % name)
+            continue
         if v[0] == '-o':
             r = subprocess.run([sys.executable, CPY, *c['flags'], c['src'], '-o', v[2]],
                                capture_output=True, cwd=HERE, stdin=subprocess.DEVNULL)

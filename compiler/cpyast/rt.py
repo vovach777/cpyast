@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import struct
 import sys
+from functools import cmp_to_key
 
 M150 = (1 << 150) - 1
 _I32 = "i" if memoryview(bytearray(4)).cast("i").itemsize == 4 else "l"
@@ -764,6 +765,10 @@ class RT:
         if a == 0 or a is None or b == 0 or b is None:
             return 0
         if not self._is_mem(a) or not self._is_mem(b):
+            # Function pointers are Python callables, not memory. Same object
+            # means the same function; a pointer and a non-pointer are not equal.
+            if not self._is_mem(a) and not self._is_mem(b):
+                return 1 if a is b else 0
             return 0
         ba, oa = self._buf_of(a)
         bb, ob = self._buf_of(b)
@@ -828,6 +833,25 @@ class RT:
         if idx >= len(self.refs):
             self.fail("dangling pointer")
         return self.refs[idx]
+
+    def qsort(self, base: object, nmemb: int, size: int, compar: object) -> int:
+        """C qsort. Elements are raw bytes of `size`; the comparator is a C function."""
+        n = int(nmemb)
+        sz = int(size)
+        if n <= 1 or sz <= 0 or compar is None or compar == 0:
+            return 0
+        buf, bo = self._pair(base)
+        if bo < 0 or bo + n * sz > buf.size:
+            self.fail("qsort out of bounds")
+
+        def cmp(i: int, j: int) -> int:
+            return int(compar(self.padd(base, i * sz, "B"), self.padd(base, j * sz, "B")))  # type: ignore[operator]
+
+        order = sorted(range(n), key=cmp_to_key(cmp))
+        chunks = [bytes(buf.raw[bo + i * sz : bo + (i + 1) * sz]) for i in order]
+        for i, chunk in enumerate(chunks):
+            buf.raw[bo + i * sz : bo + (i + 1) * sz] = chunk
+        return 0
 
     # --- bytes / strings ---------------------------------------------------
 

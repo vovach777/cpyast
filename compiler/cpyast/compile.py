@@ -179,6 +179,7 @@ BUILTIN_FUNCS = {
     "abort": "cabort",
     "rand": "crand",
     "srand": "csrand",
+    "qsort": "qsort",
     "fopen": "fopen",
     "fclose": "fclose",
     "fgetc": "fgetc",
@@ -290,6 +291,11 @@ class Compiler:
         self.range_bits: dict[str, int] = {}
         self.nonneg: set[str] = set()
         self.ptr_ge0: set[str] = set()
+        self.cell_abs: dict[str, int | None] = {}
+        self.arr_bad: set[str] = set()
+        self.proven_abs: dict[str, int] = {}
+        self.loop_entry: dict[str, int | None] = {}
+        self.range_trips: list[int | None] = []
         self.implicit_warned: set[str] = set()
         # id(expr) → signed width that provably holds it. Memory loads are
         # already the cell width (a 'H' view is 0..65535), so promote() must
@@ -631,6 +637,10 @@ class Compiler:
         d = names[0]
         if isinstance(d, c_ast.Constant) and d.type not in ("string", "char"):
             return self.const_eval(d)
+        # pycparser 3.12: ArrayDesignator(expr=Constant). 2.21/3.11 pass a bare Constant.
+        expr = getattr(d, "expr", None)
+        if expr is not None and not isinstance(d, c_ast.Constant):
+            return self.const_eval(expr)
         return self.const_eval(d)
 
     def _init_string(self, addr: ast.expr, ty: Ty, init: c_ast.Constant) -> list[ast.stmt]:
@@ -672,44 +682,162 @@ class Compiler:
         return []
 
     def _init_arr(self, addr: ast.expr, ty: Ty, init: c_ast.InitList, scalar_view: bool, node: object) -> list[ast.stmt]:
+        pos = [0]
+        return self._fill_arr(addr, ty, list(init.exprs), pos, scalar_view, node, elided=False)
+
+    def _wants_elision(self, elem: Ty, item: c_ast.Node) -> bool:
+        """Scalar where a brace was omitted: the subaggregate takes the next values."""
+        elem = self.resolve(elem)
+        expr = item.expr if isinstance(item, c_ast.NamedInitializer) else item
+        if isinstance(expr, c_ast.InitList):
+            return False
+        if isinstance(expr, c_ast.Constant) and expr.type == "string":
+            return False
+        return elem.kind == "arr" or self._is_agg(elem)
+
+    def _stop_elision(self, elem: Ty, item: c_ast.Node) -> bool:
+        """A brace or designator that closes this unbraced subobject."""
+        if isinstance(item, c_ast.NamedInitializer):
+            return True
+        elem = self.resolve(elem)
+        if isinstance(item, c_ast.InitList) and not (elem.kind == "arr" or self._is_agg(elem)):
+            return True
+        return False
+
+    def _fill_arr(
+        self,
+        addr: ast.expr,
+        ty: Ty,
+        exprs: list,
+        pos: list,
+        scalar_view: bool,
+        node: object,
+        elided: bool,
+    ) -> list[ast.stmt]:
         elem = self.resolve(ty.pointee)  # type: ignore[arg-type]
+        length = ty.length if ty.length is not None else 10**9
         stmts: list[ast.stmt] = []
         i = 0
-        for item in init.exprs:
-            expr: c_ast.Node = item
+        while i < length and pos[0] < len(exprs):
+            item = exprs[pos[0]]
             if isinstance(item, c_ast.NamedInitializer):
+                if elided:
+                    break
                 i = self._design_index(item.name)
-                expr = item.expr
-            if isinstance(expr, c_ast.InitList) or (
-                elem.kind == "arr" and isinstance(expr, c_ast.Constant) and expr.type == "string"
-            ):
+                pos[0] += 1
+                stmts.extend(self._init_elem(addr, elem, i, item.expr, scalar_view, node))
+                i += 1
+                continue
+            if elided and self._stop_elision(elem, item):
+                break
+            if self._wants_elision(elem, item):
+                before = pos[0]
                 sub, sub_sc = self._sub_addr(addr, elem, i, scalar_view)
-                stmts.extend(self._init_into(sub, elem, expr, sub_sc, expr))
-            elif self._is_agg(elem):
-                sub, _ = self._sub_addr(addr, elem, i, scalar_view)
-                e, t = self.gen_expr(expr)
-                if not self._is_agg(t):
-                    self.err("structure initializer is not a structure", expr)
-                stmts.append(ast.Expr(value=self.rt("memcpy", [sub, e, self.const(self.sizeof(elem))])))
-            else:
-                e, t = self.gen_expr(expr)
-                dst = elem if elem.kind != "func" else self.pointer(elem)
-                val = self.convert(e, t, dst, False, expr)
-                if self._is_int(elem):
-                    val = self.finish_store(elem, val)
-                    if scalar_view:
-                        stmts.extend(self.store_stmts(LV("mem", elem, base=addr, index=self.const(i)), val))
-                    else:
-                        stmts.extend(self._byte_store_stmts(addr, self.const(i * self.sizeof(elem)), elem, val))
-                elif elem.kind in ("ptr", "func"):
-                    if scalar_view:
-                        stmts.append(ast.Expr(value=self.rt("wr", [addr, self.const(i), val])))
-                    else:
-                        stmts.append(ast.Expr(value=self.rt("pstore", [addr, self.const(i * 8), val])))
-                else:
-                    self.err("bad array initializer", expr)
+                stmts.extend(self._elide_into(sub, elem, exprs, pos, sub_sc, node))
+                if pos[0] == before:
+                    break
+                i += 1
+                continue
+            pos[0] += 1
+            stmts.extend(self._init_elem(addr, elem, i, item, scalar_view, node))
             i += 1
         return stmts
+
+    def _elide_into(
+        self, addr: ast.expr, ty: Ty, exprs: list, pos: list, scalar_view: bool, node: object
+    ) -> list[ast.stmt]:
+        ty = self.resolve(ty)
+        if ty.kind == "arr":
+            return self._fill_arr(addr, ty, exprs, pos, scalar_view, node, elided=True)
+        if self._is_agg(ty):
+            return self._elide_fields(addr, ty, exprs, pos, node)
+        return []
+
+    def _elide_fields(self, addr: ast.expr, ty: Ty, exprs: list, pos: list, node: object) -> list[ast.stmt]:
+        fields = list(self.resolve(ty).fields)
+        stmts: list[ast.stmt] = []
+        fi = 0
+        while fi < len(fields) and pos[0] < len(exprs):
+            item = exprs[pos[0]]
+            if isinstance(item, c_ast.NamedInitializer):
+                break
+            _nm, fty, off = fields[fi]
+            fty = self.resolve(fty)
+            if self._stop_elision(fty, item):
+                break
+            if self._wants_elision(fty, item):
+                before = pos[0]
+                sub, scalar = self._field_view(addr, fty, off)
+                stmts.extend(self._elide_into(sub, fty, exprs, pos, scalar, node))
+                if pos[0] == before:
+                    break
+                fi += 1
+                continue
+            pos[0] += 1
+            stmts.extend(self._init_field_one(addr, fty, off, item, node))
+            fi += 1
+        return stmts
+
+    def _field_view(self, addr: ast.expr, fty: Ty, off: int) -> tuple[ast.expr, bool]:
+        sub = self._padd_bytes(addr, self.const(off))
+        if fty.kind == "arr":
+            kind, leaf = self.leaf_info(fty)
+            if kind == "scalar":
+                return self.rt("cast", [sub, self.const(self.fmt(leaf))]), True
+            if kind == "ptr":
+                return self.rt("cast", [sub, self.const("P")]), True
+        return sub, False
+
+    def _init_field_one(self, addr: ast.expr, fty: Ty, off: int, expr: c_ast.Node, node: object) -> list[ast.stmt]:
+        fty = self.resolve(fty)
+        if isinstance(expr, c_ast.InitList) or (
+            fty.kind == "arr" and isinstance(expr, c_ast.Constant) and expr.type == "string"
+        ):
+            sub, scalar = self._field_view(addr, fty, off)
+            return self._init_into(sub, fty, expr, scalar, expr)
+        if self._is_agg(fty):
+            e, t = self.gen_expr(expr)
+            sub = self._padd_bytes(addr, self.const(off))
+            return [ast.Expr(value=self.rt("memcpy", [sub, e, self.const(self.sizeof(fty))]))]
+        if fty.kind == "arr":
+            self.err("array member needs a brace or string initializer", expr)
+        e, t = self.gen_expr(expr)
+        dst = fty if fty.kind != "func" else self.pointer(fty)
+        val = self.convert(e, t, dst, False, expr)
+        if self._is_int(fty):
+            val = self.finish_store(fty, val)
+            return self._byte_store_stmts(addr, self.const(off), fty, val)
+        return [ast.Expr(value=self.rt("pstore", [addr, self.const(off), val]))]
+
+    def _init_elem(
+        self, addr: ast.expr, elem: Ty, i: int, expr: c_ast.Node, scalar_view: bool, node: object
+    ) -> list[ast.stmt]:
+        elem = self.resolve(elem)
+        if isinstance(expr, c_ast.InitList) or (
+            elem.kind == "arr" and isinstance(expr, c_ast.Constant) and expr.type == "string"
+        ):
+            sub, sub_sc = self._sub_addr(addr, elem, i, scalar_view)
+            return self._init_into(sub, elem, expr, sub_sc, expr)
+        if self._is_agg(elem):
+            sub, _ = self._sub_addr(addr, elem, i, scalar_view)
+            e, t = self.gen_expr(expr)
+            if not self._is_agg(t):
+                self.err("structure initializer is not a structure", expr)
+            return [ast.Expr(value=self.rt("memcpy", [sub, e, self.const(self.sizeof(elem))]))]
+        e, t = self.gen_expr(expr)
+        dst = elem if elem.kind != "func" else self.pointer(elem)
+        val = self.convert(e, t, dst, False, expr)
+        if self._is_int(elem):
+            val = self.finish_store(elem, val)
+            if scalar_view:
+                return self.store_stmts(LV("mem", elem, base=addr, index=self.const(i)), val)
+            return self._byte_store_stmts(addr, self.const(i * self.sizeof(elem)), elem, val)
+        if elem.kind in ("ptr", "func"):
+            if scalar_view:
+                return [ast.Expr(value=self.rt("wr", [addr, self.const(i), val]))]
+            return [ast.Expr(value=self.rt("pstore", [addr, self.const(i * 8), val]))]
+        self.err("bad array initializer", expr)
+        return []
 
     def _init_fields(self, addr: ast.expr, ty: Ty, init: c_ast.InitList, node: object) -> list[ast.stmt]:
         fields = list(self.resolve(ty).fields)
@@ -1033,6 +1161,9 @@ class Compiler:
         if v is not None:
             return self._signed_bits(v)
         if isinstance(expr, ast.Name):
+            cap = self.proven_abs.get(expr.id)
+            if cap is not None:
+                return self._signed_bits(cap)
             return self.range_bits.get(expr.id)
         if isinstance(expr, ast.Compare) or (
             isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not)
@@ -1086,6 +1217,7 @@ class Compiler:
         return False
 
     def note_stored(self, py: str, ty: Ty, value: ast.expr) -> None:
+        self.proven_abs.pop(py, None)
         if ty.kind in ("ptr", "arr"):
             self._note_ptr(py, value)
             return
@@ -1311,6 +1443,37 @@ class Compiler:
                 return val, ty
         return val, cands[-1]
 
+    def _null_member_off(self, node: c_ast.Node) -> int | None:
+        """Byte offset of `&(((T *)0)->member)`, or None if this is not that shape.
+
+        Evaluated at compile time so offsetof does not touch a null pointer.
+        """
+        if not (isinstance(node, c_ast.UnaryOp) and node.op == "&"):
+            return None
+        ref = node.expr
+        if not (isinstance(ref, c_ast.StructRef) and ref.type == "->"):
+            return None
+        base = ref.name
+        if not isinstance(base, c_ast.Cast):
+            return None
+        inner = base.expr
+        while isinstance(inner, c_ast.Cast):
+            inner = inner.expr
+        if not (isinstance(inner, c_ast.Constant) and inner.type not in ("string", "char")):
+            return None
+        if self.const_eval(inner) != 0:
+            return None
+        pty = self.type_of(base.to_type)
+        if pty.kind != "ptr" or pty.pointee is None:
+            return None
+        sty = self.resolve(pty.pointee)
+        if not self._is_agg(sty):
+            return None
+        field = ref.field
+        fname = field.name if isinstance(field, c_ast.ID) else str(field)
+        _fty, off = self._field(sty, fname, node)
+        return off
+
     def const_eval(self, node: c_ast.Node) -> int:
         if isinstance(node, c_ast.Constant) and node.type not in ("string", "char"):
             val, _ = self.classify_int(node.value, node)
@@ -1323,6 +1486,9 @@ class Compiler:
                 return sym.init
             self.err(f"'{node.name}' is not a constant", node)
         if isinstance(node, c_ast.UnaryOp):
+            off = self._null_member_off(node)
+            if off is not None:
+                return off
             if node.op == "sizeof":
                 if isinstance(node.expr, (c_ast.Typename, c_ast.TypeDecl, c_ast.PtrDecl, c_ast.ArrayDecl, c_ast.IdentifierType)):
                     return self.sizeof(self.type_of(node.expr))
@@ -1681,6 +1847,10 @@ class Compiler:
             n = self.sizeof_of(node.expr)
             return self.const(n), self.SIZE
         if op == "&":
+            off = self._null_member_off(node)
+            if off is not None:
+                # offsetof fold: &(((T *)0)->member) is the byte offset, never a null deref.
+                return self.const(off), self.ULONG
             if isinstance(node.expr, c_ast.UnaryOp) and node.expr.op == "*":
                 return self.gen_expr(node.expr.expr)
             lv = self.as_lvalue(node.expr)
@@ -2038,11 +2208,20 @@ class Compiler:
         raise AssertionError
 
     def _tag_load(self, expr: ast.expr, ty: Ty) -> ast.expr:
-        """A cell load is already in range: 'H' is 0..65535, 'b' is -128..127."""
+        """A cell load is already in range: 'H' is 0..65535, 'b' is -128..127.
+
+        A local array whose address never escapes keeps a max-abs of what was
+        stored, so a later sum can see that the elements are small.
+        """
         if ty.kind != "int":
             return expr
+        tight: int | None = None
+        if ty.signed and isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name):
+            py = expr.value.id
+            if py in self.cell_abs and self.cell_abs[py] is not None:
+                tight = self._signed_bits(self.cell_abs[py])
         if ty.signed:
-            self.bounded[id(expr)] = ty.bits
+            self.bounded[id(expr)] = tight if tight is not None else ty.bits
         else:
             self.bounded[id(expr)] = ty.bits + 1
             self.nonneg_expr.add(id(expr))
@@ -2208,6 +2387,7 @@ class Compiler:
             ti = self.tmp()
             stmts.append(ast.Assign(targets=[self.nm(ti, ast.Store())], value=index))
             index = self.nm(ti)
+        self._note_cell(base, value)
         return stmts + [
             ast.Assign(
                 targets=[
@@ -2216,6 +2396,29 @@ class Compiler:
                 value=value,
             )
         ]
+
+    def _note_cell(self, base: ast.expr, value: ast.expr) -> None:
+        if not isinstance(base, ast.Name) or base.id not in self.cell_abs:
+            return
+        if self.cell_abs[base.id] is None:
+            return
+        bound = self._expr_abs(value)
+        if bound is None:
+            self.cell_abs[base.id] = None
+        else:
+            self.cell_abs[base.id] = max(self.cell_abs[base.id] or 0, bound)
+
+    def _expr_abs(self, expr: ast.expr) -> int | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, int) and not isinstance(expr.value, bool):
+            return abs(expr.value)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+            return self._expr_abs(expr.operand)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitAnd):
+            for side in (expr.left, expr.right):
+                c = self._const_int(side)
+                if c is not None and c >= 0:
+                    return c
+        return None
 
     def gen_assign_stmts(self, node: c_ast.Assignment) -> list[ast.stmt]:
         lv = self.as_lvalue(node.lvalue)
@@ -2346,7 +2549,14 @@ class Compiler:
         for i, a in enumerate(args):
             e, t = self.gen_expr(a)
             if i < len(fty.params):
-                call_args.append(self.convert(e, t, fty.params[i], False, a))
+                pty = fty.params[i]
+                if self._is_agg(pty):
+                    if not self._is_agg(t):
+                        self.err("passing a non-structure to a structure parameter", a)
+                    # The callee copies. Pass the address of this object.
+                    call_args.append(e)
+                else:
+                    call_args.append(self.convert(e, t, pty, False, a))
             else:
                 call_args.append(self.vararg(e, t))
         return ast.Call(func=callee, args=call_args, keywords=[]), fty.ret
@@ -2465,6 +2675,10 @@ class Compiler:
             return self.rt(meth, [narg(0, self.INT)]), self.INT
         if meth == "assert_fail":
             return self.rt("assert_fail", [narg(0, CP), narg(1, self.INT), narg(2, CP)]), self.VOID
+        if meth == "qsort":
+            base, _ = arg(0)
+            compar, _ = arg(3)
+            return self.rt("qsort", [base, narg(1, self.SIZE), narg(2, self.SIZE), compar]), self.VOID
         self.err(f"builtin {meth} is not wired", node)
         raise AssertionError
 
@@ -2680,6 +2894,399 @@ class Compiler:
         pre = ast.Assign(targets=[self.nm(flag, ast.Store())], value=self.const(False))
         return [pre, outer]
 
+    def _try_const(self, node: c_ast.Node | None) -> int | None:
+        if node is None:
+            return None
+        try:
+            return self.const_eval(node)
+        except CError:
+            return None
+
+    def _writes_c(self, node: c_ast.Node | None, name: str, dead: bool = False) -> bool:
+        """True if `name` is assigned in node. A nested declaration of the same name shadows it."""
+        if node is None or dead:
+            return False
+        if isinstance(node, c_ast.Compound):
+            shadowed = False
+            for it in node.block_items or []:
+                if self._writes_c(it, name, shadowed):
+                    return True
+                if isinstance(it, c_ast.Decl) and it.name == name:
+                    shadowed = True
+            return False
+        if isinstance(node, c_ast.For):
+            init = node.init
+            declared: list[str] = []
+            if isinstance(init, c_ast.Decl) and init.name:
+                declared = [init.name]
+            elif isinstance(init, c_ast.DeclList):
+                declared = [d.name for d in init.decls if isinstance(d, c_ast.Decl) and d.name]
+            if name in declared:
+                return False
+            for _, ch in node.children():
+                if self._writes_c(ch, name, False):
+                    return True
+            return False
+        if isinstance(node, c_ast.Assignment) and isinstance(node.lvalue, c_ast.ID) and node.lvalue.name == name:
+            return True
+        if isinstance(node, c_ast.UnaryOp) and node.op in ("++", "--", "p++", "p--"):
+            if isinstance(node.expr, c_ast.ID) and node.expr.name == name:
+                return True
+        for _, ch in node.children():
+            if self._writes_c(ch, name, False):
+                return True
+        return False
+
+    def _expr_stable(self, node: c_ast.Node | None, body: c_ast.Node | None, iv: str) -> bool:
+        """Bound expression: constants and locals the body does not write and whose address is not taken."""
+        if node is None:
+            return False
+        if isinstance(node, c_ast.Constant):
+            return node.type != "string"
+        if isinstance(node, c_ast.Cast):
+            return self._expr_stable(node.expr, body, iv)
+        if isinstance(node, c_ast.UnaryOp):
+            if node.op not in ("+", "-", "~", "!"):
+                return False
+            return self._expr_stable(node.expr, body, iv)
+        if isinstance(node, c_ast.BinaryOp):
+            return self._expr_stable(node.left, body, iv) and self._expr_stable(node.right, body, iv)
+        if isinstance(node, c_ast.ID):
+            if node.name == iv:
+                return False
+            sym = self.scope.lookup(node.name)
+            if sym is None:
+                return False
+            if sym.kind == "enum":
+                return True
+            if sym.kind not in ("local", "param", "static"):
+                return False
+            if node.name in self.escapes or sym.escaped:
+                return False
+            if self._writes_c(body, node.name):
+                return False
+            return True
+        return False
+
+    def _c_ge0(self, node: c_ast.Node | None) -> bool:
+        if node is None:
+            return False
+        v = self._try_const(node)
+        if v is not None:
+            return v >= 0
+        if isinstance(node, c_ast.ID):
+            sym = self.scope.lookup(node.name)
+            return bool(sym and sym.py and sym.py in self.nonneg)
+        return False
+
+    def _for_iv_init(self, init: c_ast.Node | None) -> tuple[str, c_ast.Node] | None:
+        if isinstance(init, c_ast.Assignment) and init.op == "=" and isinstance(init.lvalue, c_ast.ID):
+            if init.rvalue is None or isinstance(init.rvalue, c_ast.InitList):
+                return None
+            return init.lvalue.name, init.rvalue
+        if isinstance(init, c_ast.Decl) and init.name and init.init is not None:
+            if isinstance(init.init, c_ast.InitList):
+                return None
+            return init.name, init.init
+        return None
+
+    def _for_step(self, nxt: c_ast.Node | None, name: str) -> int | None:
+        if isinstance(nxt, c_ast.UnaryOp) and isinstance(nxt.expr, c_ast.ID) and nxt.expr.name == name:
+            if nxt.op in ("++", "p++"):
+                return 1
+            if nxt.op in ("--", "p--"):
+                return -1
+            return None
+        if isinstance(nxt, c_ast.Assignment) and isinstance(nxt.lvalue, c_ast.ID) and nxt.lvalue.name == name:
+            k = self._try_const(nxt.rvalue)
+            if k is None or k <= 0:
+                return None
+            if nxt.op == "+=":
+                return k
+            if nxt.op == "-=":
+                return -k
+        return None
+
+    def _at_type_edge(self, op: str, step: int, bound: c_ast.Node, ty: Ty) -> bool:
+        """`i <= TYPE_MAX` (and the decreasing mirror) overflows in C. Leave it a while."""
+        if not ty.signed:
+            return False
+        v = self._try_const(bound)
+        if v is None:
+            return False
+        hi = (1 << (ty.bits - 1)) - 1
+        lo = -(1 << (ty.bits - 1))
+        if op == "<=" and step > 0 and v >= hi:
+            return True
+        if op == ">=" and step < 0 and v <= lo:
+            return True
+        return False
+
+    def _mark_arr_bad(self, node: c_ast.Node | None) -> None:
+        """Names used as a pointer (anything but the base of a[i]) cannot keep cell bounds."""
+        if node is None:
+            return
+        if isinstance(node, c_ast.ArrayRef):
+            if isinstance(node.name, c_ast.ID):
+                self._mark_arr_bad(node.subscript)
+            else:
+                self._mark_arr_bad(node.name)
+                self._mark_arr_bad(node.subscript)
+            return
+        if isinstance(node, c_ast.ID):
+            self.arr_bad.add(node.name)
+            return
+        for _, ch in node.children():
+            self._mark_arr_bad(ch)
+
+    def _capture_loop_entry(self) -> None:
+        sc: Scope | None = self.scope
+        while sc is not None:
+            for sym in sc.table.values():
+                if sym.py is None or sym.ty.kind != "int" or sym.py in self.loop_entry:
+                    continue
+                bits = self.range_bits.get(sym.py)
+                if bits is None or bits >= 62:
+                    self.loop_entry[sym.py] = None
+                else:
+                    self.loop_entry[sym.py] = 1 << max(bits - 1, 0)
+            sc = sc.parent
+
+    def _trip_count(self, start: c_ast.Node, op: str, bound: c_ast.Node, step: int) -> int | None:
+        a = self._try_const(start)
+        b = self._try_const(bound)
+        if a is None or b is None or step == 0:
+            return None
+        if step > 0 and op == "<":
+            return 0 if a >= b else (b - a + step - 1) // step
+        if step > 0 and op == "<=":
+            return 0 if a > b else (b - a) // step + 1
+        k = -step
+        if step < 0 and op == ">":
+            return 0 if a <= b else (a - b - 1) // k + 1
+        if step < 0 and op == ">=":
+            return 0 if a < b else (a - b) // k + 1
+        return None
+
+    def _c_abs(self, node: c_ast.Node | None) -> int | None:
+        if node is None:
+            return None
+        v = self._try_const(node)
+        if v is not None:
+            return abs(v)
+        if isinstance(node, c_ast.Cast) or (isinstance(node, c_ast.UnaryOp) and node.op in ("+", "-")):
+            return self._c_abs(node.expr)
+        if isinstance(node, c_ast.BinaryOp) and node.op == "&":
+            for side in (node.left, node.right):
+                c = self._try_const(side)
+                if c is not None and c >= 0:
+                    return c
+        if isinstance(node, c_ast.ArrayRef) and isinstance(node.name, c_ast.ID):
+            sym = self.scope.lookup(node.name.name)
+            if sym is not None and sym.py is not None and sym.py in self.cell_abs:
+                cap = self.cell_abs[sym.py]
+                if cap is not None:
+                    return cap
+        return None
+
+    def _account(self, node: c_ast.Node | None) -> tuple[dict[str, int], set[str]]:
+        """Per execution: abs added to each name, and names written in a way we cannot bound."""
+        acc: dict[str, int] = {}
+        poison: set[str] = set()
+        if node is None:
+            return acc, poison
+        if isinstance(node, c_ast.Compound):
+            for it in node.block_items or []:
+                d, p = self._account(it)
+                poison |= p
+                for name, delta in d.items():
+                    if name not in poison:
+                        acc[name] = acc.get(name, 0) + delta
+            return {k: v for k, v in acc.items() if k not in poison}, poison
+        if isinstance(node, c_ast.If):
+            d1, p1 = self._account(node.iftrue)
+            d2, p2 = self._account(node.iffalse)
+            poison |= p1 | p2
+            for name in set(d1) | set(d2):
+                if name in poison:
+                    continue
+                acc[name] = max(d1.get(name, 0), d2.get(name, 0))
+            return acc, poison
+        if isinstance(node, (c_ast.While, c_ast.DoWhile, c_ast.Switch)):
+            return {}, set(self._loop_targets(node))
+        if isinstance(node, c_ast.For):
+            parsed = self._for_iv_init(node.init)
+            step = self._for_step(node.next, parsed[0]) if parsed else None
+            cond = node.cond
+            trips: int | None = None
+            iv = None
+            if (
+                parsed
+                and step
+                and isinstance(cond, c_ast.BinaryOp)
+                and isinstance(cond.left, c_ast.ID)
+                and cond.left.name == parsed[0]
+                and cond.op in ("<", "<=", ">", ">=")
+                and ((step > 0 and cond.op in ("<", "<=")) or (step < 0 and cond.op in (">", ">=")))
+                and self._expr_stable(cond.right, node.stmt, parsed[0])
+                and not self._writes_c(node.stmt, parsed[0])
+            ):
+                iv = parsed[0]
+                trips = self._trip_count(parsed[1], cond.op, cond.right, step)
+            if iv is None or trips is None:
+                return {}, set(self._loop_targets(node))
+            d, p = self._account(node.stmt)
+            poison |= p
+            poison.add(iv)
+            for name, delta in d.items():
+                if name not in poison:
+                    acc[name] = delta * trips
+            return acc, poison
+        if isinstance(node, c_ast.Assignment) and isinstance(node.lvalue, c_ast.ID):
+            name = node.lvalue.name
+            if node.op in ("+=", "-="):
+                d = self._c_abs(node.rvalue)
+                if d is None:
+                    poison.add(name)
+                else:
+                    acc[name] = d
+            else:
+                poison.add(name)
+            return acc, poison
+        if isinstance(node, c_ast.UnaryOp) and node.op in ("++", "--", "p++", "p--"):
+            if isinstance(node.expr, c_ast.ID):
+                poison.add(node.expr.name)
+            return acc, poison
+        if isinstance(node, c_ast.Decl) and node.name:
+            poison.add(node.name)
+            return acc, poison
+        # Expression statement or other wrapper: look through one level, but do not
+        # re-count an assignment we already handled.
+        for _, ch in node.children():
+            d, p = self._account(ch)
+            poison |= p
+            for name, delta in d.items():
+                if name not in poison:
+                    acc[name] = acc.get(name, 0) + delta
+        return {k: v for k, v in acc.items() if k not in poison}, poison
+
+    def _prove_accums(self, body: c_ast.Node | None) -> None:
+        """If a range nest adds a bounded amount, the accumulator stays inside its type."""
+        prod = 1
+        for t in self.range_trips:
+            if t is None:
+                return
+            prod *= t
+        deltas, poison = self._account(body)
+        for name, delta in deltas.items():
+            if name in poison:
+                continue
+            sym = self.scope.lookup(name)
+            if sym is None or sym.py is None or sym.ty.kind != "int" or not sym.ty.signed:
+                continue
+            entry = self.loop_entry.get(sym.py)
+            if entry is None:
+                continue
+            final = entry + prod * delta
+            hi = (1 << (sym.ty.bits - 1)) - 1
+            if final <= hi:
+                self.proven_abs[sym.py] = final
+
+    def _gen_range_for(self, node: c_ast.For) -> list[ast.stmt] | None:
+        """Canonical `for (i = A; i < B; i++)` as `for i in range`, or None to keep while.
+
+        After a condition exit, C's `i` is the first value that failed the test
+        (Python's for leaves the last yielded value). An empty range must leave
+        `i == A`, so the fixing assignment sits in for-else and only runs when
+        the range was non-empty and did not break.
+        """
+        parsed = self._for_iv_init(node.init)
+        if parsed is None or node.cond is None or not isinstance(node.cond, c_ast.BinaryOp):
+            return None
+        name, rhs = parsed
+        cond = node.cond
+        if cond.op not in ("<", "<=", ">", ">=") or not isinstance(cond.left, c_ast.ID) or cond.left.name != name:
+            return None
+        step = self._for_step(node.next, name)
+        if step is None:
+            return None
+        if step > 0 and cond.op not in ("<", "<="):
+            return None
+        if step < 0 and cond.op not in (">", ">="):
+            return None
+        sym = self.scope.lookup(name)
+        if sym is None or sym.py is None or sym.kind not in ("local", "param", "static"):
+            return None
+        ty = self.resolve(sym.ty)
+        if not self._is_int(ty):
+            return None
+        if name in self.escapes or sym.escaped or self._writes_c(node.stmt, name):
+            return None
+        if not self._expr_stable(cond.right, node.stmt, name):
+            return None
+        if self._at_type_edge(cond.op, step, cond.right, ty):
+            return None
+        py = sym.py
+        be, bt = self.gen_expr(cond.right)
+        setup: list[ast.stmt] = []
+        if not self._simple(be):
+            tname = self.tmp()
+            setup.append(ast.Assign(targets=[self.nm(tname, ast.Store())], value=be))
+            be = self.nm(tname)
+        if cond.op == "<":
+            stop: ast.expr = be
+        elif cond.op == "<=":
+            stop = ast.BinOp(left=be, op=ast.Add(), right=self.const(1))
+        elif cond.op == ">":
+            stop = be
+        else:
+            stop = ast.BinOp(left=be, op=ast.Sub(), right=self.const(1))
+        if step > 0:
+            lower_ok = self._c_ge0(rhs)
+        elif cond.op == ">=":
+            lower_ok = self._c_ge0(cond.right)
+        else:
+            bv = self._try_const(cond.right)
+            lower_ok = (bv is not None and bv >= -1) or (bv is None and self._c_ge0(cond.right))
+        trips = self._trip_count(rhs, cond.op, cond.right, step)
+        outermost = not self.range_trips
+        if outermost:
+            self._capture_loop_entry()
+        self.range_trips.append(trips)
+        self._saturate_loop(node.stmt)
+        if lower_ok:
+            self.nonneg.add(py)
+        else:
+            self.nonneg.discard(py)
+        self._prove_accums(node.stmt)
+        self.loops.append("py")
+        body = self.as_body(node.stmt)
+        self.loops.pop()
+        self.range_trips.pop()
+        if outermost:
+            self.loop_entry.clear()
+        if ty.signed:
+            self.nonneg.discard(py)
+        else:
+            self.nonneg.add(py)
+        self.range_bits[py] = ty.bits if ty.signed else ty.bits + 1
+        self.fit_bits[py] = ty.bits
+        ae, be2, cty = self.uac(self.nm(py), ty, be, bt)
+        test = self.as_bool(self.apply_bin(cond.op, ae, be2, cty), self.INT)
+        args = [self.nm(py), stop] if step == 1 else [self.nm(py), stop, self.const(step)]
+        loop = ast.For(
+            target=self.nm(py, ast.Store()),
+            iter=ast.Call(func=self.nm("range"), args=args, keywords=[]),
+            body=body,
+            orelse=[
+                ast.Assign(
+                    targets=[self.nm(py, ast.Store())],
+                    value=ast.BinOp(left=self.nm(py), op=ast.Add(), right=self.const(step)),
+                )
+            ],
+        )
+        return setup + [ast.If(test=test, body=[loop], orelse=[])]
+
     def gen_for(self, node: c_ast.For) -> list[ast.stmt]:
         pre: list[ast.stmt] = []
         self.push()
@@ -2692,6 +3299,10 @@ class Compiler:
             else:
                 e, _ = self.gen_expr(node.init)
                 pre.append(ast.Expr(value=e))
+        ranged = self._gen_range_for(node)
+        if ranged is not None:
+            self.pop()
+            return pre + ranged
         # Init ran once. Everything the condition, body, or step writes is loop-carried.
         self._saturate_loop(node.cond, node.next, node.stmt)
         if node.cond is not None:
@@ -2914,6 +3525,20 @@ class Compiler:
         if self.func_ret.kind == "void":
             e, _ = self.gen_expr(node.expr)
             return self.mark(node) + [ast.Expr(value=e), ast.Return(value=None)]
+        if self._is_agg(self.func_ret):
+            e, t = self.gen_expr(node.expr)
+            if not self._is_agg(t):
+                self.err("return of non-structure from a structure function", node)
+            n = self.sizeof(self.func_ret)
+            dest = self.tmp()
+            return self.mark(node) + [
+                ast.Assign(
+                    targets=[self.nm(dest, ast.Store())],
+                    value=self.rt("arr", [self.const(n), self.const("B")]),
+                ),
+                ast.Expr(value=self.rt("memcpy", [self.nm(dest), e, self.const(n)])),
+                ast.Return(value=self.nm(dest)),
+            ]
         e, t = self.gen_expr(node.expr)
         v = self.convert(e, t, self.func_ret, False, node)
         v = self.finish_store(self.func_ret, v) if self.func_ret.kind == "int" else v
@@ -2982,6 +3607,8 @@ class Compiler:
                 )
             )
             self.ptr_ge0.add(py)
+            if ty.kind == "arr" and fmt in ("b", "h", "i", "q") and sym.name not in self.arr_bad:
+                self.cell_abs[py] = 0
             if decl.init is not None:
                 stmts.extend(self._init_into(self.nm(py), ty, decl.init, how == "flat", decl))
             if static or sym.kind == "global":
@@ -3270,6 +3897,10 @@ class Compiler:
         self.func_py = "<module>"
         self.inits.extend(self.apply_line(decl, self.init_stmts(sym, decl, static=True)))
 
+    def _tail_returns(self, stmts: list[ast.stmt]) -> bool:
+        """True when the last statement already returns, so a second return is dead."""
+        return bool(stmts) and isinstance(stmts[-1], ast.Return)
+
     def emit_func(self, fn: c_ast.FuncDef) -> None:
         decl = fn.decl
         name = decl.name
@@ -3283,6 +3914,12 @@ class Compiler:
         self.fit_bits = {}
         self.range_bits = {}
         self.nonneg = set()
+        self.cell_abs = {}
+        self.proven_abs = {}
+        self.loop_entry = {}
+        self.range_trips = []
+        self.arr_bad = set()
+        self._mark_arr_bad(fn)
         self.tmp_i = 0
         self.push()
         cparams = []
@@ -3341,16 +3978,33 @@ class Compiler:
                     )
                 )
             else:
-                py = self.fresh(pname)
-                py_args.append(ast.arg(arg=py))
-                self.scope.table[pname] = Sym(pname, py, pty, "param", escaped=False)
-                if pty.kind == "int":
-                    self.note_stored(py, pty, self.nm(py))
+                if self._is_agg(pty):
+                    raw = self.tmp()
+                    py_args.append(ast.arg(arg=raw))
+                    py = self.fresh(pname)
+                    self.scope.table[pname] = Sym(pname, py, pty, "param", escaped=False)
+                    n = self.sizeof(self.resolve(pty))
+                    bindings.append(
+                        ast.Assign(
+                            targets=[self.nm(py, ast.Store())],
+                            value=self.rt("arr", [self.const(n), self.const("B")]),
+                        )
+                    )
+                    bindings.append(
+                        ast.Expr(value=self.rt("memcpy", [self.nm(py), self.nm(raw), self.const(n)]))
+                    )
+                    self.ptr_ge0.add(py)
+                else:
+                    py = self.fresh(pname)
+                    py_args.append(ast.arg(arg=py))
+                    self.scope.table[pname] = Sym(pname, py, pty, "param", escaped=False)
+                    if pty.kind == "int":
+                        self.note_stored(py, pty, self.nm(py))
         if name == "main":
             self.main_py = sym.py
             self.main_params = len(cparams)
         body = bindings + self.gen_compound(fn.body, fresh=False)
-        if fty.ret.kind != "void":
+        if fty.ret.kind != "void" and not self._is_agg(fty.ret) and not self._tail_returns(body):
             body.append(ast.Return(value=self.const(0)))
         if not body:
             body = [ast.Pass()]
