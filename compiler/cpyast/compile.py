@@ -1256,8 +1256,10 @@ class Compiler:
         be, bt = self.gen_expr(node.right)
         if op in ("+", "-") and (at.kind == "ptr" or bt.kind == "ptr" or at.kind == "arr" or bt.kind == "arr"):
             return self.ptr_arith(op, ae, at, be, bt, node)
-        if op in ("==", "!=") and (at.kind == "ptr" or bt.kind == "ptr"):
+        if op in ("==", "!=") and (at.kind in ("ptr", "arr") or bt.kind in ("ptr", "arr")):
             return self.ptr_eq(op, ae, at, be, bt), self.INT
+        if op in ("<", ">", "<=", ">=") and (at.kind in ("ptr", "arr") or bt.kind in ("ptr", "arr")):
+            return self.ptr_cmp(op, ae, at, be, bt, node), self.INT
         if op in ("<<", ">>"):
             return self.gen_shift(op, ae, at, be, bt, node)
         if at.kind != "int" or bt.kind != "int":
@@ -1295,6 +1297,15 @@ class Compiler:
         if op == "!=":
             return ast.IfExp(test=e, body=self.const(0), orelse=self.const(1))
         return e
+
+    def ptr_cmp(self, op: str, ae: ast.expr, at: Ty, be: ast.expr, bt: Ty, node: object) -> ast.expr:
+        if at.kind == "arr":
+            at = self.pointer(at.pointee)  # type: ignore[arg-type]
+        if bt.kind == "arr":
+            bt = self.pointer(bt.pointee)  # type: ignore[arg-type]
+        if at.kind != "ptr" or bt.kind != "ptr":
+            self.err(f"'{op}' on {at.pretty()} and {bt.pretty()}", node)
+        return self.rt("pcmp", [self.const(op), ae, be])
 
     def gen_shift(self, op: str, ae: ast.expr, at: Ty, be: ast.expr, bt: Ty, node: object) -> tuple[ast.expr, Ty]:
         if at.kind != "int" or bt.kind != "int":

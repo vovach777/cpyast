@@ -1,0 +1,465 @@
+[
+ {
+  "name": "conv_probe",
+  "src": "c/conv_probe.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/conv_probe.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "u64mul",
+  "src": "c/u64mul.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/u64mul.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "charsign",
+  "src": "c/charsign.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/charsign.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "explicit_cast_wraps",
+  "src": "c/explicit_cast_wraps.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/explicit_cast_wraps.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "signed_bigint_no_trap",
+  "src": "c/signed_bigint_no_trap.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/signed_bigint_no_trap.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "implicit_narrowing",
+  "src": "c/implicit_narrowing.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "implicit signed narrowing",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "trap_overflow",
+  "src": "c/trap_overflow.c",
+  "args": [],
+  "stdin": null,
+  "flags": [
+   "--trap"
+  ],
+  "standalone": false,
+  "expect_err": "signed integer overflow",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "int_landing_loop",
+  "src": "c/int_landing_loop.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "does not fit",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "int_landing_inc",
+  "src": "c/int_landing_inc.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "does not fit",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "int_landing_sum",
+  "src": "c/int_landing_sum.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "does not fit",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "unsigned_cells",
+  "src": "c/unsigned_cells.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/unsigned_cells.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "ptr_inc",
+  "src": "c/ptr_inc.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/ptr_inc.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "ptr_mixed",
+  "src": "c/ptr_mixed.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/ptr_mixed.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "memset_memcpy",
+  "src": "c/memset_memcpy.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/memset_memcpy.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "argv",
+  "src": "c/argv.c",
+  "args": [
+   "a",
+   "bb"
+  ],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/argv.out",
+  "expect_rc": 3
+ },
+ {
+  "name": "asan_after_block",
+  "src": "c/asan_after_block.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "after the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "use_after_free",
+  "src": "c/use_after_free.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "use-after-free",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "leak_report",
+  "src": "c/leak_report.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "leaked 1 block",
+  "expect_rc": 0
+ },
+ {
+  "name": "b5_before_block_const",
+  "src": "c/b5_before_block_const.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "b5_e5",
+  "src": "c/b5_e5.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "neg_var_idx",
+  "src": "c/neg_var_idx.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "otcc_neg_malloc_rd",
+  "src": "c/otcc_neg_malloc_rd.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "otcc_neg_malloc_wr",
+  "src": "c/otcc_neg_malloc_wr.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "otcc_neg_local_rd",
+  "src": "c/otcc_neg_local_rd.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "otcc_neg_local_wr",
+  "src": "c/otcc_neg_local_wr.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "otcc_neg_global_rd",
+  "src": "c/otcc_neg_global_rd.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "otcc_neg_global_wr",
+  "src": "c/otcc_neg_global_wr.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "otcc_neg_aset_neg",
+  "src": "c/otcc_neg_aset_neg.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "otcc_neg_ainc_neg",
+  "src": "c/otcc_neg_ainc_neg.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "before the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "otcc_neg_valid_interior",
+  "src": "c/otcc_neg_valid_interior.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/otcc_neg_valid_interior.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "macros",
+  "src": "c/macros.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/macros.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "implicit_putchar",
+  "src": "c/implicit_putchar.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/implicit_putchar.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "unknown_function",
+  "src": "c/unknown_function.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "'no_such' undeclared",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "sykes2_noinclude",
+  "src": "c/sykes2_noinclude.c",
+  "args": [
+   "12:34:56"
+  ],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/sykes2_noinclude.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "palic89_typed_enc_noise_63x65",
+  "src": "c/palic89_typed_enc_noise_63x65.c",
+  "args": [],
+  "stdin": "img/noise_63x65.ppm",
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/palic89_typed_enc_noise_63x65.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "palic89_typed_dec_noise_63x65",
+  "src": "c/palic89_typed_dec_noise_63x65.c",
+  "args": [],
+  "stdin": "c/palic89_typed_enc_noise_63x65.out",
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/palic89_typed_dec_noise_63x65.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "palic89_codec_c_noise_63x65",
+  "src": "c/palic89_codec_c_noise_63x65.c",
+  "args": [
+   "c"
+  ],
+  "stdin": "img/noise_63x65.ppm",
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/palic89_codec_c_noise_63x65.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "palic89_typed_enc_grad_1x37",
+  "src": "c/palic89_typed_enc_grad_1x37.c",
+  "args": [],
+  "stdin": "img/grad_1x37.ppm",
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/palic89_typed_enc_grad_1x37.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "palic89_typed_dec_grad_1x37",
+  "src": "c/palic89_typed_dec_grad_1x37.c",
+  "args": [],
+  "stdin": "c/palic89_typed_enc_grad_1x37.out",
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/palic89_typed_dec_grad_1x37.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "palic89_codec_c_grad_1x37",
+  "src": "c/palic89_codec_c_grad_1x37.c",
+  "args": [
+   "c"
+  ],
+  "stdin": "img/grad_1x37.ppm",
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/palic89_codec_c_grad_1x37.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "palic89_typed_enc_extreme_80x80",
+  "src": "c/palic89_typed_enc_extreme_80x80.c",
+  "args": [],
+  "stdin": "img/extreme_80x80.ppm",
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/palic89_typed_enc_extreme_80x80.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "palic89_typed_dec_extreme_80x80",
+  "src": "c/palic89_typed_dec_extreme_80x80.c",
+  "args": [],
+  "stdin": "c/palic89_typed_enc_extreme_80x80.out",
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/palic89_typed_dec_extreme_80x80.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "palic89_codec_c_extreme_80x80",
+  "src": "c/palic89_codec_c_extreme_80x80.c",
+  "args": [
+   "c"
+  ],
+  "stdin": "img/extreme_80x80.ppm",
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/palic89_codec_c_extreme_80x80.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "ptr_rel",
+  "src": "c/ptr_rel.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/ptr_rel.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "ptr_cmp_diff",
+  "src": "c/ptr_cmp_diff.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "pointer comparison of different objects",
+  "expect_rc": "nonzero"
+ }
+]

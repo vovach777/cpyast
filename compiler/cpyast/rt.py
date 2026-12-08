@@ -766,6 +766,40 @@ class RT:
         bb, ob = self._buf_of(b)
         return 1 if ba.raw is bb.raw and oa == ob else 0
 
+    def pcmp(self, op: str, a: object, b: object) -> int:
+        """Relational compare of two pointers, by byte offset in one block.
+
+        Different objects are undefined in C. With ASan that is a runtime
+        error; without it, the order of the two blocks is fixed for the run.
+        """
+        def loc(p: object) -> tuple[Buf | None, int]:
+            if p == 0 or p is None:
+                return None, 0
+            if not self._is_mem(p):
+                self.fail("pointer comparison of non-pointer")
+            return self._buf_of(p)
+
+        ba, oa = loc(a)
+        bb, ob = loc(b)
+        if ba is None or bb is None or ba.raw is not bb.raw:
+            if self.asan:
+                self.fail("pointer comparison of different objects")
+            ka = -1 if ba is None else id(ba.raw)
+            kb = -1 if bb is None else id(bb.raw)
+            diff = (oa - ob) if ka == kb else (-1 if ka < kb else 1)
+        else:
+            diff = oa - ob
+        if op == "<":
+            return 1 if diff < 0 else 0
+        if op == ">":
+            return 1 if diff > 0 else 0
+        if op == "<=":
+            return 1 if diff <= 0 else 0
+        if op == ">=":
+            return 1 if diff >= 0 else 0
+        self.fail("bad pointer comparison")
+        raise AssertionError
+
     # --- bytes / strings ---------------------------------------------------
 
     def _pair(self, p: object) -> tuple[Buf, int]:
