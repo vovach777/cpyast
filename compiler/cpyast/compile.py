@@ -10,6 +10,7 @@ unsigned values stay in the 2**150 ring.
 from __future__ import annotations
 
 import ast
+import sys
 from dataclasses import dataclass, field
 
 from pycparser import c_ast, c_parser
@@ -244,9 +245,10 @@ def _walk_addr(node: c_ast.Node | None, acc: set[str]) -> None:
 
 
 class Compiler:
-    def __init__(self, mlong: int = 64, trap: bool = False):
+    def __init__(self, mlong: int = 64, trap: bool = False, asan: bool = True):
         self.mlong = 32 if mlong == 32 else 64
         self.trap = trap
+        self.asan = asan
         self.typedefs: dict[str, Ty] = {}
         self.global_scope = Scope()
         self.scope = self.global_scope
@@ -268,6 +270,15 @@ class Compiler:
         self.fn_names: list[str] = []
         self.file = "<input>"
         self.lmap: dict[tuple[str, int], tuple[str, int, str]] = {}
+        self.fit_bits: dict[str, int] = {}
+        self.range_bits: dict[str, int] = {}
+        self.nonneg: set[str] = set()
+        self.implicit_warned: set[str] = set()
+        # id(expr) → signed width that provably holds it. Memory loads are
+        # already the cell width (a 'H' view is 0..65535), so promote() must
+        # not mask them again.
+        self.bounded: dict[int, int] = {}
+        self.nonneg_expr: set[int] = set()
         self._init_types()
         self._seed_builtins()
 
@@ -413,9 +424,32 @@ class Compiler:
 
     def lookup(self, name: str, node: object | None = None) -> Sym:
         sym = self.scope.lookup(name)
+        if sym is None and name in BUILTIN_FUNCS:
+            return self._implicit_builtin(name, node)
         if sym is None:
             self.err(f"'{name}' undeclared", node)
         return sym  # type: ignore[return-value]
+
+    def _implicit_builtin(self, name: str, node: object | None) -> Sym:
+        existing = self.global_scope.table.get(name)
+        if existing is not None:
+            return existing
+        if name not in self.implicit_warned:
+            self.implicit_warned.add(name)
+            file, line, col = self.file, 1, 1
+            coord = getattr(node, "coord", None) if node is not None else None
+            if coord is not None:
+                file = getattr(coord, "file", None) or file
+                line = getattr(coord, "line", None) or line
+                col = getattr(coord, "column", None) or col
+            sys.stderr.write(
+                f"{file}:{line}:{col}: warning: implicit declaration of function '{name}'\n"
+            )
+        ty = Ty("func", ret=self.INT, params=(), variadic=True, name="function")
+        sym = Sym(name, "f_" + name, ty, "builtin", builtin=BUILTIN_FUNCS[name], defined=True)
+        self.used_py.add(sym.py)
+        self.global_scope.table[name] = sym
+        return sym
 
     def mark(self, node: object) -> list[ast.stmt]:
         # Line map, not a call. otcc_py keeps the hot path free of _at()
@@ -445,13 +479,156 @@ class Compiler:
         line = int(getattr(coord, "line", 0) or 0) if coord is not None else 0
         return self.const(line)
 
+    def _const_int(self, expr: ast.expr) -> int | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, int) and not isinstance(expr.value, bool):
+            return expr.value
+        return None
+
     def m150(self, expr: ast.expr) -> ast.expr:
+        v = self._const_int(expr)
+        if v is not None:
+            return self.const(v & ((1 << 150) - 1))
         return ast.BinOp(left=expr, op=ast.BitAnd(), right=self.nm("_M150"))
 
     def mask_n(self, expr: ast.expr, bits: int) -> ast.expr:
+        v = self._const_int(expr)
+        if v is not None:
+            if bits >= 150:
+                return self.const(v & ((1 << 150) - 1))
+            return self.const(v & ((1 << bits) - 1))
         if bits >= 150:
             return self.m150(expr)
-        return ast.BinOp(left=expr, op=ast.BitAnd(), right=self.const((1 << bits) - 1))
+        limit = (1 << bits) - 1
+        expr = self._peel_wide_mask(expr, limit)
+        have = self._mask_const(expr)
+        if have is not None and have <= limit:
+            return expr
+        if self._expr_nonneg(expr):
+            vb = self.value_bits(expr)
+            # Non-negative and within signed (bits+1) means 0 .. 2^bits-1.
+            if vb is not None and vb <= bits + 1:
+                return expr
+        return ast.BinOp(left=expr, op=ast.BitAnd(), right=self.const(limit))
+
+    def _mask_const(self, expr: ast.expr) -> int | None:
+        if not isinstance(expr, ast.BinOp) or not isinstance(expr.op, ast.BitAnd):
+            return None
+        for side in (expr.left, expr.right):
+            c = self._const_int(side)
+            if c is not None and c >= 0:
+                return c
+            if isinstance(side, ast.Name) and side.id == "_M150":
+                return (1 << 150) - 1
+        return None
+
+    def _peel_wide_mask(self, expr: ast.expr, limit: int) -> ast.expr:
+        have = self._mask_const(expr)
+        if have is None or have <= limit or not isinstance(expr, ast.BinOp):
+            return expr
+        if isinstance(expr.right, ast.Name) and expr.right.id == "_M150":
+            return expr.left
+        if isinstance(expr.left, ast.Name) and expr.left.id == "_M150":
+            return expr.right
+        if self._const_int(expr.right) == have:
+            return expr.left
+        if self._const_int(expr.left) == have:
+            return expr.right
+        return expr
+
+    def _signed_bits(self, v: int) -> int:
+        if v >= 0:
+            return v.bit_length() + 1
+        return (v + 1).bit_length() + 1
+
+    def value_bits(self, expr: ast.expr) -> int | None:
+        """Signed width that provably holds expr, or None."""
+        hit = self.bounded.get(id(expr))
+        if hit is not None:
+            return hit
+        if isinstance(expr, ast.NamedExpr):
+            return self.value_bits(expr.value)
+        if isinstance(expr, ast.IfExp):
+            return self.value_bits(expr.body)
+        v = self._const_int(expr)
+        if v is not None:
+            return self._signed_bits(v)
+        if isinstance(expr, ast.Name):
+            return self.range_bits.get(expr.id)
+        if isinstance(expr, ast.Compare) or (
+            isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not)
+        ):
+            return 1
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitAnd):
+            c = self._mask_const(expr)
+            if c is not None:
+                return self._signed_bits(c)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
+            a = self.value_bits(expr.left)
+            b = self.value_bits(expr.right)
+            if a is None or b is None or max(a, b) > 120:
+                return None
+            return max(a, b) + 1
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.UAdd):
+            return self.value_bits(expr.operand)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+            attr = expr.func.attr
+            if attr in ("wrap_s", "to_s", "narrow_s", "fit_s") and len(expr.args) >= 2:
+                b = self._const_int(expr.args[1])
+                if b is not None:
+                    return b
+            if attr == "rd":
+                return None
+        return None
+
+    def _expr_nonneg(self, expr: ast.expr) -> bool:
+        if id(expr) in self.nonneg_expr:
+            return True
+        if isinstance(expr, ast.NamedExpr):
+            return self._expr_nonneg(expr.value)
+        if isinstance(expr, ast.IfExp):
+            return self._expr_nonneg(expr.body)
+        v = self._const_int(expr)
+        if v is not None:
+            return v >= 0
+        if isinstance(expr, ast.Name):
+            return expr.id in self.nonneg
+        if isinstance(expr, ast.Attribute) and expr.attr == "base_i":
+            return True
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return self._expr_nonneg(expr.left) and self._expr_nonneg(expr.right)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitAnd):
+            c = self._mask_const(expr)
+            return c is not None
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.LShift):
+            return self._expr_nonneg(expr.left)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.UAdd):
+            return self._expr_nonneg(expr.operand)
+        return False
+
+    def note_stored(self, py: str, ty: Ty, value: ast.expr) -> None:
+        if ty.kind != "int":
+            self.nonneg.discard(py)
+            self.range_bits.pop(py, None)
+            self.fit_bits.pop(py, None)
+            return
+        vb = self.value_bits(value)
+        if not ty.signed:
+            self.nonneg.add(py)
+            wide = ty.bits + 1
+            self.range_bits[py] = wide if vb is None or vb > wide else vb
+            return
+        self.fit_bits[py] = ty.bits
+        self.range_bits[py] = ty.bits if vb is None or vb > ty.bits else vb
+        if self._expr_nonneg(value):
+            self.nonneg.add(py)
+        else:
+            self.nonneg.discard(py)
+
+    def _index_nonneg(self, index: ast.expr) -> bool:
+        v = self._const_int(index)
+        if v is not None:
+            return v >= 0
+        return self._expr_nonneg(index)
 
     # -- C types from pycparser ---------------------------------------------
 
@@ -694,6 +871,9 @@ class Compiler:
             )
         if src.signed and dst.signed:
             if dst.bits < src.bits:
+                vb = self.value_bits(expr)
+                if vb is not None and vb <= dst.bits:
+                    return expr
                 if explicit:
                     return self.rt("wrap_s", [expr, self.const(dst.bits)])
                 return self.rt("narrow_s", [expr, self.const(dst.bits), self.const(dst.pretty())])
@@ -762,6 +942,25 @@ class Compiler:
         )
 
     def as_bool(self, expr: ast.expr, ty: Ty) -> ast.expr:
+        # A comparison or &&/|| is already a condition. Do not wrap it in `!= 0`.
+        if isinstance(expr, (ast.Compare, ast.BoolOp)):
+            return expr
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+            return expr
+        if isinstance(expr, ast.IfExp):
+            # `1 if c else 0` is how && / || are lowered. The test is the condition.
+            b = self._const_int(expr.body)
+            o = self._const_int(expr.orelse)
+            if b == 1 and o == 0:
+                return expr.test
+            if b == 0 and o == 1:
+                return ast.UnaryOp(op=ast.Not(), operand=expr.test)
+        v = self._const_int(expr)
+        if v is not None:
+            if ty.kind == "int" and not ty.signed:
+                bits = max(ty.bits, 1)
+                v = v & (((1 << 150) - 1) if bits >= 150 else ((1 << bits) - 1))
+            return self.const(v != 0)
         if ty.kind == "ptr":
             return expr
         if ty.kind == "int" and not ty.signed:
@@ -787,6 +986,39 @@ class Compiler:
             return self.mask_n(expr, ty.bits)
         return expr
 
+    def known_fit(self, expr: ast.expr, bits: int) -> bool:
+        """True when expr is already inside the signed range of `bits`."""
+        vb = self.value_bits(expr)
+        if vb is not None and vb <= bits:
+            return True
+        if isinstance(expr, ast.Constant):
+            v = expr.value
+            if isinstance(v, bool):
+                return True
+            if isinstance(v, int):
+                lo = -(1 << (bits - 1))
+                hi = (1 << (bits - 1)) - 1
+                return lo <= v <= hi
+            return False
+        if isinstance(expr, ast.Compare):
+            return True
+        if isinstance(expr, ast.Name):
+            known = self.fit_bits.get(expr.id)
+            return known is not None and known <= bits
+        if isinstance(expr, ast.IfExp):
+            return self.known_fit(expr.body, bits) and self.known_fit(expr.orelse, bits)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+            attr = expr.func.attr
+            if attr in ("wrap_s", "to_s", "narrow_s", "fit_s") and len(expr.args) >= 2:
+                b = expr.args[1]
+                if isinstance(b, ast.Constant) and isinstance(b.value, int) and b.value <= bits:
+                    return True
+            # rd() reaches here only after a same-type convert, so the cell
+            # already holds a value of this width.
+            if attr == "rd":
+                return True
+        return False
+
     def finish_store(self, ty: Ty, value: ast.expr) -> ast.expr:
         if ty.kind != "int":
             return value
@@ -794,7 +1026,36 @@ class Compiler:
             return self.mask_n(value, 1)
         if not ty.signed:
             return self.mask_n(value, ty.bits)
-        return self.rt("fit_s", [value, self.const(ty.bits), self.const(ty.pretty())])
+        if self.known_fit(value, ty.bits):
+            return value
+        lo = -(1 << (ty.bits - 1))
+        hi = (1 << (ty.bits - 1)) - 1
+        simple = isinstance(value, (ast.Name, ast.Constant))
+        if simple:
+            shown: ast.expr = value
+            test_v: ast.expr = value
+        else:
+            t = self.tmp()
+            shown = self.nm(t)
+            test_v = self.walrus(t, value)
+        msg = ast.BinOp(
+            left=ast.BinOp(
+                left=self.const("signed overflow: value "),
+                op=ast.Add(),
+                right=ast.Call(func=self.nm("str"), args=[shown], keywords=[]),
+            ),
+            op=ast.Add(),
+            right=self.const(f" does not fit '{ty.pretty()}'"),
+        )
+        return ast.IfExp(
+            test=ast.Compare(
+                left=self.const(lo),
+                ops=[ast.LtE(), ast.LtE()],
+                comparators=[test_v, self.const(hi)],
+            ),
+            body=shown,
+            orelse=self.rt("fail", [msg]),
+        )
 
     # -- expressions --------------------------------------------------------
 
@@ -1022,6 +1283,12 @@ class Compiler:
         --trap keeps the checked runtime helpers. Division toward zero stays a
         helper because Python // floors.
         """
+        av = self._const_int(ae)
+        bv = self._const_int(be)
+        if av is not None and bv is not None and (not self.trap or op in self._CMP_AST):
+            folded = self._fold_bin(op, av, bv, ty)
+            if folded is not None:
+                return self.const(folded)
         cmp_cls = self._CMP_AST.get(op)
         if cmp_cls is not None:
             if not ty.signed:
@@ -1060,6 +1327,48 @@ class Compiler:
         if ty.signed or op in ("&", "|", "^"):
             return raw
         return self.m150(raw)
+
+    def _fold_bin(self, op: str, a: int, b: int, ty: Ty) -> int | None:
+        if op in ("/", "%") and b == 0:
+            return None
+        if op in ("<<", ">>") and b < 0:
+            return None
+        try:
+            if op == "+":
+                r = a + b
+            elif op == "-":
+                r = a - b
+            elif op == "*":
+                r = a * b
+            elif op == "/":
+                r = _cdiv(a, b)
+            elif op == "%":
+                r = _cmod(a, b)
+            elif op == "&":
+                r = a & b
+            elif op == "|":
+                r = a | b
+            elif op == "^":
+                r = a ^ b
+            elif op == "<":
+                return int(a < b)
+            elif op == ">":
+                return int(a > b)
+            elif op == "<=":
+                return int(a <= b)
+            elif op == ">=":
+                return int(a >= b)
+            elif op == "==":
+                return int(a == b)
+            elif op == "!=":
+                return int(a != b)
+            else:
+                return None
+        except (OverflowError, ValueError):
+            return None
+        if ty.signed or op in ("&", "|", "^", "/", "%"):
+            return r
+        return r & ((1 << 150) - 1)
 
     def gen_ternary(self, node: c_ast.TernaryOp) -> tuple[ast.expr, Ty]:
         ce, ct = self.gen_expr(node.cond)
@@ -1118,18 +1427,87 @@ class Compiler:
         self.err("not an lvalue", node)
         raise AssertionError
 
+    def _tag_load(self, expr: ast.expr, ty: Ty) -> ast.expr:
+        """A cell load is already in range: 'H' is 0..65535, 'b' is -128..127."""
+        if ty.kind != "int":
+            return expr
+        if ty.signed:
+            self.bounded[id(expr)] = ty.bits
+        else:
+            self.bounded[id(expr)] = ty.bits + 1
+            self.nonneg_expr.add(id(expr))
+        return expr
+
     def load(self, lv: LV) -> ast.expr:
         if lv.kind == "name":
             assert lv.py is not None
             return self.nm(lv.py)
         assert lv.base is not None and lv.index is not None
-        return self.rt("rd", [lv.base, lv.index])
+        if self._mv_ok(lv.ty):
+            return self._tag_load(self._mv_load(lv.base, lv.index), lv.ty)
+        return self._tag_load(self.rt("rd", [lv.base, lv.index]), lv.ty)
+
+    def _mv_ok(self, ty: Ty) -> bool:
+        return ty.kind == "int" or ty.name == "_Bool"
+
+    def _mv_index(self, base: ast.expr, index: ast.expr) -> ast.expr:
+        return ast.BinOp(
+            left=ast.Attribute(value=base, attr="base_i", ctx=ast.Load()),
+            op=ast.Add(),
+            right=index,
+        )
+
+    def _bind(self, expr: ast.expr) -> tuple[list[ast.expr], ast.expr]:
+        """Evaluate expr once. Returns prefix walruses and a pure name or the expr."""
+        if self._simple(expr):
+            return [], expr
+        t = self.tmp()
+        return [self.walrus(t, expr)], self.nm(t)
+
+    def _mv_load(self, base: ast.expr, index: ast.expr) -> ast.expr:
+        """p.mv[p.base_i + i], or _rt.rd when the view is missing (unaligned).
+
+        base and index run once. Sharing those nodes across the None-check
+        and the subscript would rerun side effects such as p++.
+        """
+        pre, base = self._bind(base)
+        nonneg = self._index_nonneg(index)
+        ipre, index = self._bind(index)
+        pre = pre + ipre
+
+        def idx() -> ast.expr:
+            return ast.BinOp(
+                left=ast.Attribute(value=base, attr="base_i", ctx=ast.Load()),
+                op=ast.Add(),
+                right=index,
+            )
+
+        def mv() -> ast.expr:
+            return ast.Attribute(value=base, attr="mv", ctx=ast.Load())
+
+        acc: ast.expr = ast.Subscript(value=mv(), slice=idx(), ctx=ast.Load())
+        if self.asan and not nonneg:
+            t = self.tmp()
+            acc = ast.IfExp(
+                test=ast.Compare(
+                    left=self.walrus(t, idx()),
+                    ops=[ast.GtE()],
+                    comparators=[self.const(0)],
+                ),
+                body=ast.Subscript(value=mv(), slice=self.nm(t), ctx=ast.Load()),
+                orelse=self.rt("fail", [self.const("out-of-bounds read before the block")]),
+            )
+        if pre:
+            return self.seq(pre + [acc])
+        return acc
 
     def _simple(self, e: ast.expr) -> bool:
         return isinstance(e, (ast.Name, ast.Constant))
 
     def store(self, lv: LV, value: ast.expr) -> ast.expr:
         value = self.finish_store(lv.ty, value)
+        if lv.kind == "name" and lv.py is not None:
+            self.note_stored(lv.py, lv.ty, value)
         if lv.kind == "name":
             assert lv.py is not None and lv.sym is not None
             if lv.sym.kind in ("global", "static"):
@@ -1146,8 +1524,99 @@ class Compiler:
             ti = self.tmp()
             parts.append(self.walrus(ti, index))
             index = self.nm(ti)
-        parts.append(self.rt("wr", [base, index, value]))
+        if self._mv_ok(lv.ty):
+            parts.append(self._mv_store_expr(base, index, value))
+        else:
+            parts.append(self.rt("wr", [base, index, value]))
         return self.seq(parts)
+
+    def _mv_store_expr(self, base: ast.expr, index: ast.expr, value: ast.expr) -> ast.expr:
+        """Expression form. Hot stores are statements (STORE_SUBSCR)."""
+        if not self._simple(value) or (self.asan and not self._index_nonneg(index)):
+            return self.rt("wr", [base, index, value])
+        stored = ast.Subscript(
+            value=ast.Tuple(
+                elts=[
+                    ast.Call(
+                        func=ast.Attribute(
+                            value=ast.Attribute(value=base, attr="mv", ctx=ast.Load()),
+                            attr="__setitem__",
+                            ctx=ast.Load(),
+                        ),
+                        args=[self._mv_index(base, index), value],
+                        keywords=[],
+                    ),
+                    value,
+                ],
+                ctx=ast.Load(),
+            ),
+            slice=self.const(-1),
+            ctx=ast.Load(),
+        )
+        return stored
+
+    def store_stmts(self, lv: LV, value: ast.expr) -> list[ast.stmt]:
+        value = self.finish_store(lv.ty, value)
+        if lv.kind == "name":
+            assert lv.py is not None and lv.sym is not None
+            self.note_stored(lv.py, lv.ty, value)
+            if lv.sym.kind in ("global", "static"):
+                self.globals_assigned.add(lv.py)
+            return [ast.Assign(targets=[self.nm(lv.py, ast.Store())], value=value)]
+        assert lv.base is not None and lv.index is not None
+        if not self._mv_ok(lv.ty):
+            return [ast.Expr(value=self.rt("wr", [lv.base, lv.index, value]))]
+        return self._mv_store_stmts(lv.base, lv.index, value)
+
+    def _mv_store_stmts(self, base: ast.expr, index: ast.expr, value: ast.expr) -> list[ast.stmt]:
+        stmts: list[ast.stmt] = []
+        slice_expr: ast.expr = self._mv_index(base, index)
+        if self.asan and not self._index_nonneg(index):
+            t = self.tmp()
+            stmts.append(ast.Assign(targets=[self.nm(t, ast.Store())], value=slice_expr))
+            stmts.append(
+                ast.If(
+                    test=ast.Compare(left=self.nm(t), ops=[ast.Lt()], comparators=[self.const(0)]),
+                    body=[
+                        ast.Expr(
+                            value=self.rt(
+                                "fail",
+                                [self.const("out-of-bounds write before the block")],
+                            )
+                        )
+                    ],
+                    orelse=[],
+                )
+            )
+            slice_expr = self.nm(t)
+        assign = ast.Assign(
+            targets=[
+                ast.Subscript(
+                    value=ast.Attribute(value=base, attr="mv", ctx=ast.Load()),
+                    slice=slice_expr,
+                    ctx=ast.Store(),
+                )
+            ],
+            value=value,
+        )
+        # mv is always a view. A readonly one raises TypeError, which execute()
+        # reports as a write to read-only memory. No per-access branch.
+        return stmts + [assign]
+
+    def gen_assign_stmts(self, node: c_ast.Assignment) -> list[ast.stmt]:
+        lv = self.as_lvalue(node.lvalue)
+        pinned, base_e, idx_e = self.pin(lv)
+        stmts: list[ast.stmt] = [ast.Expr(value=p) for p in pinned]
+        rhs, rt = self.gen_expr(node.rvalue)
+        use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e)
+        if node.op == "=":
+            val = self.convert(rhs, rt, lv.ty, False, node)
+        else:
+            old = self.load(use)
+            combined, cty = self.combine(node.op[:-1], old, lv.ty, rhs, rt, node)
+            val = self.convert(combined, cty, lv.ty, False, node)
+        stmts.extend(self.store_stmts(use, val))
+        return stmts
 
     def gen_assign(self, node: c_ast.Assignment) -> tuple[ast.expr, Ty]:
         lv = self.as_lvalue(node.lvalue)
@@ -1190,6 +1659,10 @@ class Compiler:
         # Reuse gen_binary's runtime calls by inlining the same decisions.
         if op in ("<<", ">>"):
             return self.gen_shift(op, ae, at, be, bt, node)
+        if op in ("+", "-") and (
+            at.kind in ("ptr", "arr") or bt.kind in ("ptr", "arr")
+        ):
+            return self.ptr_arith(op, ae, at, be, bt, node)
         if at.kind != "int" or bt.kind != "int":
             self.err(f"'{op}' on {at.pretty()}", node)
         ae2, be2, ty = self.uac(ae, at, be, bt)
@@ -1391,6 +1864,8 @@ class Compiler:
             return []
         if isinstance(node, c_ast.Case) or isinstance(node, c_ast.Default):
             self.err("switch is not in this milestone (M3)", node)
+        if isinstance(node, c_ast.Assignment):
+            return self.mark(node) + self.gen_assign_stmts(node)
         # expression statement
         e, _ = self.gen_expr(node)
         return self.mark(node) + [ast.Expr(value=e)]
@@ -1410,10 +1885,22 @@ class Compiler:
             self.pop()
         return stmts
 
+    def _widen(self, names: set[str]) -> None:
+        for name in names:
+            sym = self.scope.lookup(name)
+            if sym is None or sym.py is None or sym.ty.kind != "int":
+                continue
+            self.range_bits[sym.py] = sym.ty.bits if sym.ty.signed else sym.ty.bits + 1
+            if sym.ty.signed:
+                self.nonneg.discard(sym.py)
+            else:
+                self.nonneg.add(sym.py)
+
     def gen_if(self, node: c_ast.If) -> list[ast.stmt]:
         ce, ct = self.gen_expr(node.cond)
         body = self.as_body(node.iftrue)
         orelse = self.as_body(node.iffalse) if node.iffalse is not None else []
+        self._widen(self._loop_targets(node.iftrue) | self._loop_targets(node.iffalse))
         return self.mark(node) + [
             ast.If(test=self.as_bool(ce, ct), body=body, orelse=orelse)
         ]
@@ -1439,8 +1926,44 @@ class Compiler:
     def _not(self, test: ast.expr) -> ast.expr:
         return ast.UnaryOp(op=ast.Not(), operand=test)
 
+    def _loop_targets(self, node: c_ast.Node | None) -> set[str]:
+        acc: set[str] = set()
+        if node is None:
+            return acc
+        if isinstance(node, c_ast.Assignment) and isinstance(node.lvalue, c_ast.ID):
+            acc.add(node.lvalue.name)
+        elif isinstance(node, c_ast.UnaryOp) and node.op in ("++", "--", "p++", "p--"):
+            if isinstance(node.expr, c_ast.ID):
+                acc.add(node.expr.name)
+        elif isinstance(node, c_ast.Decl) and node.name:
+            acc.add(node.name)
+        for _, child in node.children():
+            acc |= self._loop_targets(child)
+        return acc
+
+    def _saturate_loop(self, *nodes: c_ast.Node | None) -> None:
+        """Loop-carried values are not a one-step range. Widen them to the type.
+
+        A later assignment in the same iteration may tighten again (`x = y & 255`),
+        and uses after that assignment see the tight range. The assignment's own
+        RHS still sees the wide range, so `i = i + 1` keeps its overflow check.
+        """
+        names: set[str] = set()
+        for node in nodes:
+            names |= self._loop_targets(node)
+        for name in names:
+            sym = self.scope.lookup(name)
+            if sym is None or sym.py is None or sym.ty.kind != "int":
+                continue
+            self.range_bits[sym.py] = sym.ty.bits if sym.ty.signed else sym.ty.bits + 1
+            if sym.ty.signed:
+                self.nonneg.discard(sym.py)
+            else:
+                self.nonneg.add(sym.py)
+
     def gen_while(self, node: c_ast.While) -> list[ast.stmt]:
         # C while continue rechecks the condition — same as Python while.
+        self._saturate_loop(node.cond, node.stmt)
         self.loops.append("py")
         ce, ct = self.gen_expr(node.cond)
         test = self.as_bool(ce, ct)
@@ -1449,6 +1972,7 @@ class Compiler:
         return [ast.While(test=test, body=body, orelse=[])]
 
     def gen_do(self, node: c_ast.DoWhile) -> list[ast.stmt]:
+        self._saturate_loop(node.stmt, node.cond)
         _br, has_cont = self._body_flow(node.stmt)
         if not has_cont:
             self.loops.append("py")
@@ -1497,26 +2021,34 @@ class Compiler:
             else:
                 e, _ = self.gen_expr(node.init)
                 pre.append(ast.Expr(value=e))
+        # Init ran once. Everything the condition, body, or step writes is loop-carried.
+        self._saturate_loop(node.cond, node.next, node.stmt)
         if node.cond is not None:
             ce, ct = self.gen_expr(node.cond)
             test: ast.expr = self.as_bool(ce, ct)
         else:
             test = self.const(True)
-        nxt: list[ast.stmt] = []
-        if node.next is not None:
-            e, _ = self.gen_expr(node.next)
-            nxt.append(ast.Expr(value=e))
         _br, has_cont = self._body_flow(node.stmt)
         if not has_cont:
             self.loops.append("py")
             body = self.as_body(node.stmt)
             self.loops.pop()
+            nxt: list[ast.stmt] = []
+            if node.next is not None:
+                e, _ = self.gen_expr(node.next)
+                nxt.append(ast.Expr(value=e))
             self.pop()
             return pre + [ast.While(test=test, body=body + nxt, orelse=[])]
+        # continue must run the step, so the step is outside the inner loop.
+        # Generate the body first so ranges follow one iteration's order.
         flag = self.tmp()
         self.loops.append(("inner", flag))
         body = self.as_body(node.stmt)
         self.loops.pop()
+        nxt = []
+        if node.next is not None:
+            e, _ = self.gen_expr(node.next)
+            nxt.append(ast.Expr(value=e))
         self.pop()
         inner = ast.While(test=self.const(True), body=body + [ast.Break()], orelse=[])
         outer = ast.While(
@@ -1696,6 +2228,8 @@ class Compiler:
             value = self.const(0)
         if sym.kind in ("global", "static"):
             self.globals_assigned.add(py)
+        if ty.kind == "int":
+            self.note_stored(py, ty, value)
         stmts.append(ast.Assign(targets=[self.nm(py, ast.Store())], value=value))
         return stmts
 
@@ -1729,15 +2263,103 @@ class Compiler:
                 # already registered; ignore empty
                 if not isinstance(ext, (c_ast.Decl, c_ast.FuncDef)):
                     pass
-        body = [self._preamble_m150(), self._preamble_lmap()] + self.funcs_ast + self.inits
-        if len(body) == 2 and not self.funcs_ast and not self.inits:
+        body = self._preamble_rt() + [self._preamble_m150(), self._preamble_lmap()] + self.funcs_ast + self.inits
+        if self.main_py is not None:
+            body.append(self._preamble_entry())
+        if not self.funcs_ast and not self.inits:
             body.append(ast.Pass())
         mod = ast.Module(body=body, type_ignores=[])
         ast.fix_missing_locations(mod)
         return mod
 
+    def _preamble_rt(self) -> list[ast.stmt]:
+        """Bind _rt from the process cache, or install a fresh one.
+
+        `python3 out.py` has no injected runtime. `cpyast --run` puts one in
+        sys.modules before exec, so this does not build a second.
+        """
+        get_rt = ast.Assign(
+            targets=[self.nm("_rt", ast.Store())],
+            value=ast.Call(
+                func=ast.Attribute(
+                    value=ast.Attribute(value=self.nm("_sys"), attr="modules", ctx=ast.Load()),
+                    attr="get",
+                    ctx=ast.Load(),
+                ),
+                args=[self.const("cpyast_rt")],
+                keywords=[],
+            ),
+        )
+        install = ast.If(
+            test=ast.Compare(left=self.nm("_rt"), ops=[ast.Is()], comparators=[self.const(None)]),
+            body=[
+                ast.ImportFrom(
+                    module="cpyast.rt",
+                    names=[ast.alias(name="install", asname="_install")],
+                    level=0,
+                ),
+                ast.Assign(
+                    targets=[self.nm("_rt", ast.Store())],
+                    value=ast.Call(func=self.nm("_install"), args=[], keywords=[]),
+                ),
+            ],
+            orelse=[],
+        )
+        got = [
+            ast.Import(names=[ast.alias(name="sys", asname="_sys")]),
+            get_rt,
+            install,
+        ]
+        if self.trap:
+            got.append(
+                ast.Assign(
+                    targets=[
+                        ast.Attribute(value=self.nm("_rt"), attr="trap", ctx=ast.Store())
+                    ],
+                    value=self.const(True),
+                )
+            )
+        if not self.asan:
+            got.append(
+                ast.Assign(
+                    targets=[
+                        ast.Attribute(value=self.nm("_rt"), attr="asan", ctx=ast.Store())
+                    ],
+                    value=self.const(False),
+                )
+            )
+        return got
+
     def _preamble_m150(self) -> ast.stmt:
         return ast.Assign(targets=[self.nm("_M150", ast.Store())], value=self.const((1 << 150) - 1))
+
+    def _preamble_entry(self) -> ast.stmt:
+        call = ast.Call(
+            func=ast.Attribute(value=self.nm("_rt"), attr="run_main", ctx=ast.Load()),
+            args=[
+                self.nm(self.main_py or "main"),
+                ast.Attribute(value=self.nm("_sys"), attr="argv", ctx=ast.Load()),
+                self.const(self.main_params),
+            ],
+            keywords=[],
+        )
+        return ast.If(
+            test=ast.Compare(
+                left=self.nm("__name__"),
+                ops=[ast.Eq()],
+                comparators=[self.const("__main__")],
+            ),
+            body=[
+                ast.Expr(
+                    value=ast.Call(
+                        func=ast.Attribute(value=self.nm("_sys"), attr="exit", ctx=ast.Load()),
+                        args=[call],
+                        keywords=[],
+                    )
+                )
+            ],
+            orelse=[],
+        )
 
     def _preamble_lmap(self) -> ast.stmt:
         keys: list[ast.expr] = []
@@ -1864,6 +2486,9 @@ class Compiler:
         self.func_py = sym.py
         self.func_ret = fty.ret
         self.globals_assigned = set()
+        self.fit_bits = {}
+        self.range_bits = {}
+        self.nonneg = set()
         self.tmp_i = 0
         self.push()
         cparams = []
@@ -1904,6 +2529,8 @@ class Compiler:
                 py = self.fresh(pname)
                 py_args.append(ast.arg(arg=py))
                 self.scope.table[pname] = Sym(pname, py, pty, "param", escaped=False)
+                if pty.kind == "int":
+                    self.note_stored(py, pty, self.nm(py))
         if name == "main":
             self.main_py = sym.py
             self.main_params = len(cparams)
@@ -1975,6 +2602,7 @@ def compile_c(
     defines: list[str] | None = None,
     undefs: list[str] | None = None,
     trap: bool = False,
+    asan: bool = True,
 ) -> Compiled:
     pp = PP(mlong=mlong, includes=list(include_dirs or []))
     for d in defines or []:
@@ -1989,7 +2617,7 @@ def compile_c(
         tree = c_parser.CParser().parse(pre, filename)
     except c_parser.ParseError as e:
         raise CError(f"{filename}: error: {e}") from e
-    comp = Compiler(mlong=mlong, trap=trap)
+    comp = Compiler(mlong=mlong, trap=trap, asan=asan)
     comp.file = filename
     try:
         mod = comp.build(tree)

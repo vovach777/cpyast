@@ -95,6 +95,7 @@ def _cli(argv: list[str]) -> int:
             defines=defines,
             undefs=undefs,
             trap=trap,
+            asan=asan,
         )
     except CError as e:
         sys.stderr.write(str(e) + "\n")
@@ -110,14 +111,16 @@ def _cli(argv: list[str]) -> int:
     if compiled.main_py is None:
         sys.stderr.write(f"{files[0]}: error: no main\n")
         return 1
-    stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
-    # When stdin is a pipe we already consumed it. When it is a tty, leave it empty
-    # unless the user redirects. Interactive getchar is not required for the bench.
+    # Do not drain stdin here. A pipe that never closes (timeout, a parent
+    # that keeps the write end) used to block before main even if the program
+    # never calls getchar. Bytes are pulled on the first getchar/fread.
+    stdin_stream = None if sys.stdin.isatty() else sys.stdin.buffer
     rc, out_b, err_b = execute(
         compiled.python,
         compiled.main_py,
         compiled.main_params,
-        stdin=stdin,
+        stdin=b"",
+        stdin_stream=stdin_stream,
         argv=[files[0], *program_args],
         trap=trap,
         asan=asan,
@@ -144,13 +147,16 @@ def execute(
     mlong: int,
     timeout: float | None = None,
     module: ast.Module | None = None,
+    stdin_stream: object | None = None,
 ) -> tuple[int, bytes, bytes]:
     rt = RT()
     rt.reset(stdin=stdin, argv=argv or ["prog"], trap=trap, asan=asan, mlong=mlong)
+    rt._stdin_stream = stdin_stream
     install(rt)
     # install() returns the existing module if one was already stored — force this one.
     sys.modules["cpyast_rt"] = rt
-    ns: dict = {"_rt": rt, "__name__": "__main__"}
+    # Not "__main__": the generated module runs itself only when launched as a script.
+    ns: dict = {"_rt": rt, "__name__": "cpyast_mod"}
 
     def _alarm(signum, frame):  # noqa: ARG001
         raise TimeoutError("time limit")
@@ -185,13 +191,26 @@ def execute(
         file, line, func = rt.locate_tb(e.__traceback__)
         rt.err += f"{file}:{line}: in {func}(): runtime error: division by zero\n".encode()
     except ValueError as e:
-        text = str(e)
-        if "shift" in text:
+        fault = rt.mem_fault(e)
+        if fault:
+            rc = 1
+            file, line, func = rt.locate_tb(e.__traceback__)
+            rt.err += f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode()
+        elif "shift" in str(e):
             rc = 1
             file, line, func = rt.locate_tb(e.__traceback__)
             rt.err += f"{file}:{line}: in {func}(): runtime error: shift exponent out of range\n".encode()
         else:
             rc = 1
+            rt.err += f"internal: {type(e).__name__}: {e}\n".encode()
+            rt.err += traceback.format_exc().encode()
+    except (IndexError, AttributeError, TypeError) as e:
+        fault = rt.mem_fault(e)
+        rc = 1
+        if fault:
+            file, line, func = rt.locate_tb(e.__traceback__)
+            rt.err += f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode()
+        else:
             rt.err += f"internal: {type(e).__name__}: {e}\n".encode()
             rt.err += traceback.format_exc().encode()
     except TimeoutError:
@@ -224,7 +243,7 @@ def _json_main() -> int:
     asan = not bool(req.get("noAsan"))
     defines = list(req.get("defines") or [])
     try:
-        compiled = compile_c(source, filename, mlong=mlong, defines=defines, trap=trap)
+        compiled = compile_c(source, filename, mlong=mlong, defines=defines, trap=trap, asan=asan)
     except CError as e:
         sys.stdout.write(
             json.dumps(

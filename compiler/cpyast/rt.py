@@ -79,20 +79,67 @@ class Buf:
         if fmt in self.views:
             return self.views[fmt]
         es = FMTSZ[fmt]
-        usable = self.alloc - (self.alloc % es)
+        usable = self.size - (self.size % es)
+        # Logical size, not the alignment pad. A too-large index raises
+        # IndexError instead of silently touching the pad.
         mv = self.base[:usable].cast(fmt)
         self.views[fmt] = mv
         return mv
 
 
+class ElemView:
+    """Unaligned element access. Same indexing as a memoryview, including bounds."""
+
+    __slots__ = ("buf", "bo", "es", "code", "n", "ro")
+
+    def __init__(self, buf: Buf, bo: int, es: int, fmt: str, n: int, ro: bool):
+        self.buf = buf
+        self.bo = bo
+        self.es = es
+        self.code = _STRUCT[fmt]
+        self.n = n
+        self.ro = ro
+
+    def __getitem__(self, i: int) -> int:
+        if self.buf.freed:
+            raise ValueError("released memoryview")
+        if i < 0 or i >= self.n:
+            raise IndexError(i)
+        return struct.unpack_from(self.code, self.buf.raw, self.bo + i * self.es)[0]
+
+    def __setitem__(self, i: int, v: int) -> None:
+        if self.ro:
+            raise TypeError("cannot modify read-only memory")
+        if self.buf.freed:
+            raise ValueError("released memoryview")
+        if i < 0 or i >= self.n:
+            raise IndexError(i)
+        struct.pack_into(self.code, self.buf.raw, self.bo + i * self.es, int(v))
+
+
 class Ptr:
-    __slots__ = ("buf", "bo", "fmt", "ro")
+    __slots__ = ("buf", "bo", "fmt", "ro", "es", "mv", "base_i")
 
     def __init__(self, buf: Buf, bo: int, fmt: str, ro: bool = False):
         self.buf = buf
         self.bo = bo
         self.fmt = fmt
         self.ro = ro or buf.ro
+        self.es = FMTSZ.get(fmt, 1)
+        self.mv = None
+        self.base_i = 0
+        if fmt == "P" or not self.es:
+            return
+        if bo % self.es == 0:
+            mv = buf.view(fmt)
+            # A readonly view, not a frozen buffer: memcpy still uses buf.raw.
+            self.mv = mv.toreadonly() if self.ro else mv
+            self.base_i = bo // self.es
+            return
+        nbytes = buf.size - bo
+        n = 0 if nbytes < self.es else nbytes // self.es
+        self.mv = ElemView(buf, bo, self.es, fmt, n, self.ro)
+        self.base_i = 0
 
     def __bool__(self) -> bool:
         return True
@@ -140,6 +187,9 @@ class RT:
     ) -> None:
         self.stdin = stdin
         self.ip = 0
+        self._stdin_stream = None
+        self._stdin_buf = b""
+        self._stdin_bpos = 0
         self.out = bytearray()
         self.err = bytearray()
         self.trap = trap
@@ -420,6 +470,11 @@ class RT:
         return buf, bo, p.fmt
 
     def rd(self, p: object, i: int) -> int:
+        if isinstance(p, Ptr) and p.mv is not None:
+            i = int(i)
+            if self.asan:
+                self._asan_touch(p, i, False)
+            return p.mv[p.base_i + i]
         if isinstance(p, Ptr) and p.fmt == "P":
             buf, bo, _ = self._touch(p, i, False)
             return buf.ptrs.get(bo, 0)  # type: ignore[return-value]
@@ -428,6 +483,12 @@ class RT:
         return struct.unpack(_STRUCT[fmt], buf.raw[bo : bo + es])[0]
 
     def wr(self, p: object, i: int, v: object) -> object:
+        if isinstance(p, Ptr) and p.mv is not None:
+            i = int(i)
+            if self.asan:
+                self._asan_touch(p, i, True)
+            p.mv[p.base_i + i] = int(v)  # type: ignore[index]
+            return v
         if isinstance(p, Ptr) and p.fmt == "P":
             buf, bo, _ = self._touch(p, i, True)
             buf.ptrs[bo] = v
@@ -436,6 +497,15 @@ class RT:
         es = FMTSZ[fmt]
         buf.raw[bo : bo + es] = struct.pack(_STRUCT[fmt], int(v))
         return v
+
+    def _asan_touch(self, p: Ptr, i: int, write: bool) -> None:
+        self._check_buf(p)
+        if write and p.ro:
+            self.fail("write to read-only memory")
+        b0 = p.bo + i * p.es
+        if b0 < 0 or b0 + p.es > p.buf.size:
+            side = "before" if b0 < 0 else "after"
+            self.fail(f"out-of-bounds {('write' if write else 'read')} {side} the block")
 
     def slot(self, fmt: str, v: int = 0) -> Ptr:
         es = FMTSZ[fmt]
@@ -944,11 +1014,48 @@ class RT:
         return b
 
     def getchar(self) -> int:
-        if self.ip >= len(self.stdin):
+        if self.ip < len(self.stdin):
+            c = self.stdin[self.ip]
+            self.ip += 1
+            return c
+        stream = self._stdin_stream
+        if stream is None:
             return -1
-        c = self.stdin[self.ip]
-        self.ip += 1
+        buf = self._stdin_buf
+        pos = self._stdin_bpos
+        if pos >= len(buf):
+            # First touch pulls a chunk, not the whole pipe. A program that
+            # never calls getchar does not block, and /dev/zero does not
+            # get drained up front.
+            buf = stream.read(65536)
+            self._stdin_buf = buf if isinstance(buf, bytes) else bytes(buf)
+            pos = 0
+            if not self._stdin_buf:
+                self._stdin_stream = None
+                self._stdin_bpos = 0
+                return -1
+        c = self._stdin_buf[pos]
+        self._stdin_bpos = pos + 1
         return c
+
+    def mem_fault(self, exc: BaseException) -> str | None:
+        """Map a bare memoryview failure back to a C runtime error."""
+        if isinstance(exc, IndexError):
+            # The view covers the logical block, so an IndexError is past the end.
+            return "out-of-bounds access after the block"
+        if isinstance(exc, ValueError) and "released memoryview" in str(exc):
+            return "use-after-free"
+        if isinstance(exc, AttributeError):
+            text = str(exc)
+            if "mv" in text or "base_i" in text or "ro" in text:
+                return "null pointer dereference"
+        if isinstance(exc, TypeError):
+            text = str(exc)
+            if "read-only" in text or "readonly" in text:
+                return "write to read-only memory"
+            if "NoneType" in text:
+                return "not a pointer"
+        return None
 
     def fopen(self, path: object, mode: object) -> object:
         if not isinstance(path, Ptr) or not isinstance(mode, Ptr):
@@ -1097,6 +1204,73 @@ class RT:
                 except Exception:
                     pass
                 f.fh = None
+
+    def run_main(self, fn: object, argv: list[str] | None = None, nparams: int = 0) -> int:
+        """Entry for `python3 out.py`. Does not reset heap: module init already ran."""
+        import traceback
+
+        self.out = bytearray()
+        self.err = bytearray()
+        self.exited = None
+        self.stdin = b""
+        self.ip = 0
+        self._stdin_buf = b""
+        self._stdin_bpos = 0
+        self._stdin_stream = sys.stdin.buffer
+        self._argv_strs = list(argv or ["prog"])
+        try:
+            if nparams >= 2:
+                rc = fn(len(self._argv_strs), self.make_argv())  # type: ignore[operator]
+            elif nparams == 1:
+                rc = fn(len(self._argv_strs))  # type: ignore[operator]
+            else:
+                rc = fn()  # type: ignore[operator]
+            rc = 0 if rc is None else int(rc)
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        except RTError as e:
+            rc = 1
+            self.err += (e.message + "\n").encode()
+        except ZeroDivisionError as e:
+            rc = 1
+            file, line, func = self.locate_tb(e.__traceback__)
+            self.err += f"{file}:{line}: in {func}(): runtime error: division by zero\n".encode()
+        except ValueError as e:
+            rc = 1
+            fault = self.mem_fault(e)
+            if fault:
+                file, line, func = self.locate_tb(e.__traceback__)
+                self.err += f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode()
+            elif "shift" in str(e):
+                file, line, func = self.locate_tb(e.__traceback__)
+                self.err += f"{file}:{line}: in {func}(): runtime error: shift exponent out of range\n".encode()
+            else:
+                self.err += f"internal: {type(e).__name__}: {e}\n".encode()
+                self.err += traceback.format_exc().encode()
+        except (IndexError, AttributeError, TypeError) as e:
+            fault = self.mem_fault(e)
+            rc = 1
+            if fault:
+                file, line, func = self.locate_tb(e.__traceback__)
+                self.err += f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode()
+            else:
+                self.err += f"internal: {type(e).__name__}: {e}\n".encode()
+                self.err += traceback.format_exc().encode()
+        except Exception as e:
+            rc = 1
+            self.err += f"internal: {type(e).__name__}: {e}\n".encode()
+            self.err += traceback.format_exc().encode()
+        finally:
+            self.close_files()
+        leaks = self.leaks()
+        if leaks:
+            self.err += (leaks + "\n").encode()
+        if self.out:
+            sys.stdout.buffer.write(self.out)
+            sys.stdout.buffer.flush()
+        if self.err:
+            sys.stderr.buffer.write(self.err)
+        return rc
 
 
 def install(rt: RT | None = None) -> RT:
