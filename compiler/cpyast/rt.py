@@ -1,0 +1,1109 @@
+"""Shared process runtime. Registered as sys.modules['cpyast_rt'].
+
+Memory model follows otcc_py: a bytearray plus memoryview casts, and a Ptr
+(buffer, byte offset, element format). Signed arithmetic stays on Python int
+and is checked only at landing points unless --trap. Unsigned values live in
+the ring 2**150; the nominal width is applied at observation points.
+"""
+
+from __future__ import annotations
+
+import struct
+import sys
+
+M150 = (1 << 150) - 1
+_I32 = "i" if memoryview(bytearray(4)).cast("i").itemsize == 4 else "l"
+_U32 = "I" if memoryview(bytearray(4)).cast("I").itemsize == 4 else "L"
+
+FMTSZ = {
+    "b": 1,
+    "B": 1,
+    "h": 2,
+    "H": 2,
+    "i": 4,
+    "I": 4,
+    "q": 8,
+    "Q": 8,
+    "P": 8,
+}
+
+# Canonical names used by the compiler. Access is little-endian via struct,
+# so a cast that changes element width stays correct at any byte offset.
+F_I32 = "i"
+F_U32 = "I"
+
+_STRUCT = {
+    "b": "b",
+    "B": "B",
+    "h": "<h",
+    "H": "<H",
+    "i": "<i",
+    "I": "<I",
+    "q": "<q",
+    "Q": "<Q",
+}
+
+
+class Flow(Exception):
+    """Structured break/continue. target is the loop id."""
+
+    def __init__(self, kind: str, target: int):
+        self.kind = kind
+        self.target = target
+
+
+class RTError(Exception):
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+class Buf:
+    __slots__ = ("raw", "size", "alloc", "ro", "freed", "base", "views", "ptrs", "line", "tag")
+
+    def __init__(self, size: int, *, ro: bool = False, line: int = 0, tag: str = "malloc"):
+        size = 0 if size < 0 else size
+        pad = (8 - (size % 8)) % 8
+        self.raw = bytearray(size + pad)
+        self.size = size
+        self.alloc = size + pad
+        self.ro = ro
+        self.freed = False
+        self.base = memoryview(self.raw)
+        self.views: dict[str, memoryview] = {"B": self.base}
+        self.ptrs: dict[int, object] = {}
+        self.line = line
+        self.tag = tag
+
+    def view(self, fmt: str) -> memoryview:
+        if fmt in self.views:
+            return self.views[fmt]
+        es = FMTSZ[fmt]
+        usable = self.alloc - (self.alloc % es)
+        mv = self.base[:usable].cast(fmt)
+        self.views[fmt] = mv
+        return mv
+
+
+class Ptr:
+    __slots__ = ("buf", "bo", "fmt", "ro")
+
+    def __init__(self, buf: Buf, bo: int, fmt: str, ro: bool = False):
+        self.buf = buf
+        self.bo = bo
+        self.fmt = fmt
+        self.ro = ro or buf.ro
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __repr__(self) -> str:
+        return f"Ptr({self.fmt}@{self.bo})"
+
+    def __eq__(self, other: object) -> bool:
+        if other == 0 or other is None:
+            return False
+        if isinstance(other, Ptr):
+            return (
+                self.buf.raw is other.buf.raw
+                and self.bo == other.bo
+                and self.fmt == other.fmt
+            )
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash((id(self.buf.raw), self.bo, self.fmt))
+
+
+class FileObj:
+    __slots__ = ("kind", "fh")
+
+    def __init__(self, kind: str, fh=None):
+        self.kind = kind
+        self.fh = fh
+
+
+class RT:
+    Flow = Flow
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(
+        self,
+        *,
+        stdin: bytes = b"",
+        argv: list[str] | None = None,
+        trap: bool = False,
+        asan: bool = True,
+        mlong: int = 64,
+    ) -> None:
+        self.stdin = stdin
+        self.ip = 0
+        self.out = bytearray()
+        self.err = bytearray()
+        self.trap = trap
+        self.asan = asan
+        self.mlong = 32 if mlong == 32 else 64
+        self.live: dict[int, Buf] = {}
+        self.file = "<input>"
+        self.line = 1
+        self.func = "main"
+        self.exited: int | None = None
+        self.rng = 1
+        self.stdout = FileObj("out")
+        self.stderr = FileObj("err")
+        self.files: list[FileObj] = []
+        self._argv_strs = list(argv or ["prog"])
+        self._argv_ptr: Ptr | int = 0
+
+    # --- diagnostics -------------------------------------------------------
+
+    def at(self, file: str, line: int, func: str | None = None) -> None:
+        self.file = file or self.file
+        self.line = int(line or 1)
+        if func:
+            self.func = func
+
+    def locate_tb(self, tb: object) -> tuple[str, int, str]:
+        best: tuple[str, int, str] | None = None
+        best_ln = -1
+        while tb is not None:
+            frame = tb.tb_frame  # type: ignore[attr-defined]
+            mp = frame.f_globals.get("_LMAP")
+            if isinstance(mp, dict) and mp:
+                key = (frame.f_code.co_name, tb.tb_lineno)  # type: ignore[attr-defined]
+                hit = mp.get(key)
+                if hit:
+                    return hit[0], int(hit[1]), hit[2]
+                name = frame.f_code.co_name
+                ln = tb.tb_lineno  # type: ignore[attr-defined]
+                for (fn, mapped), val in mp.items():
+                    if fn == name and mapped <= ln and mapped >= best_ln:
+                        best = (val[0], int(val[1]), val[2])
+                        best_ln = mapped
+            tb = tb.tb_next  # type: ignore[attr-defined]
+        if best is not None:
+            return best
+        return self.file, self.line, self.func
+
+    def locate(self) -> tuple[str, int, str]:
+        frame = sys._getframe(1)
+        best: tuple[str, int, str] | None = None
+        best_ln = -1
+        while frame is not None:
+            mp = frame.f_globals.get("_LMAP")
+            if isinstance(mp, dict) and mp:
+                hit = mp.get((frame.f_code.co_name, frame.f_lineno))
+                if hit:
+                    return hit[0], int(hit[1]), hit[2]
+                name = frame.f_code.co_name
+                ln = frame.f_lineno
+                for (fn, mapped), val in mp.items():
+                    if fn == name and mapped <= ln and mapped >= best_ln:
+                        best = (val[0], int(val[1]), val[2])
+                        best_ln = mapped
+            frame = frame.f_back
+        if best is not None:
+            return best
+        return self.file, self.line, self.func
+
+    def fail(self, msg: str) -> None:
+        file, line, func = self.locate()
+        raise RTError(f"{file}:{line}: in {func}(): runtime error: {msg}")
+
+    # --- integer model -----------------------------------------------------
+
+    def _mask_n(self, bits: int) -> int:
+        return (1 << bits) - 1
+
+    def to_u(self, v: int) -> int:
+        """Signed or any int → unsigned ring 2**150."""
+        return int(v) & M150
+
+    def settle(self, v: int, bits: int) -> int:
+        return int(v) & self._mask_n(bits)
+
+    def to_s(self, v: int, bits: int) -> int:
+        """Unsigned → signed two's complement of nominal width, quiet."""
+        x = int(v) & self._mask_n(bits)
+        sign = 1 << (bits - 1)
+        if x >= sign:
+            x -= 1 << bits
+        return x
+
+    def wrap_s(self, v: int, bits: int) -> int:
+        """Explicit cast of a signed value into a narrower signed type."""
+        return self.to_s(v, bits)
+
+    def land_s(self, v: int, bits: int, what: str, tname: str) -> int:
+        x = int(v)
+        lo = -(1 << (bits - 1))
+        hi = (1 << (bits - 1)) - 1
+        if x < lo or x > hi:
+            self.fail(f"{what}: value {x} does not fit '{tname}'")
+        return x
+
+    def narrow_s(self, v: int, bits: int, tname: str) -> int:
+        return self.land_s(v, bits, "implicit signed narrowing", tname)
+
+    def fit_s(self, v: int, bits: int, tname: str) -> int:
+        return self.land_s(v, bits, "signed overflow", tname)
+
+    def _trap_s(self, v: int, bits: int, msg: str = "signed integer overflow") -> int:
+        if self.trap:
+            lo = -(1 << (bits - 1))
+            hi = (1 << (bits - 1)) - 1
+            if v < lo or v > hi:
+                self.fail(msg)
+        return v
+
+    def add(self, a: int, b: int, signed: int, bits: int) -> int:
+        if signed:
+            return self._trap_s(int(a) + int(b), bits)
+        return (int(a) + int(b)) & M150
+
+    def sub(self, a: int, b: int, signed: int, bits: int) -> int:
+        if signed:
+            return self._trap_s(int(a) - int(b), bits)
+        return (int(a) - int(b)) & M150
+
+    def mul(self, a: int, b: int, signed: int, bits: int) -> int:
+        if signed:
+            return self._trap_s(int(a) * int(b), bits)
+        return (int(a) * int(b)) & M150
+
+    def neg(self, a: int, signed: int, bits: int) -> int:
+        if signed:
+            if self.trap and int(a) == -(1 << (bits - 1)):
+                self.fail("signed integer overflow")
+            return self._trap_s(-int(a), bits)
+        return (-int(a)) & M150
+
+    def bnot(self, a: int, signed: int, bits: int) -> int:
+        if signed:
+            return self._trap_s(~int(a), bits)
+        return (~int(a)) & M150
+
+    def band(self, a: int, b: int, signed: int, bits: int) -> int:
+        r = int(a) & int(b)
+        return r if signed else (r & M150)
+
+    def bor(self, a: int, b: int, signed: int, bits: int) -> int:
+        r = int(a) | int(b)
+        return r if signed else (r & M150)
+
+    def bxor(self, a: int, b: int, signed: int, bits: int) -> int:
+        r = int(a) ^ int(b)
+        return r if signed else (r & M150)
+
+    def cdiv(self, a: int, b: int) -> int:
+        if a >= 0 and b > 0:
+            return a // b
+        q = a // b
+        if q < 0 and a % b:
+            q += 1
+        return q
+
+    def cmod(self, a: int, b: int) -> int:
+        if a >= 0 and b > 0:
+            return a % b
+        r = a % b
+        if r and ((a < 0) != (b < 0)):
+            r -= b
+        return r
+
+    def div(self, a: int, b: int, signed: int, bits: int) -> int:
+        if signed:
+            bb = int(b)
+            if bb == 0:
+                self.fail("division by zero")
+            aa = int(a)
+            lo = -(1 << (bits - 1))
+            if self.trap and aa == lo and bb == -1:
+                self.fail("division of minimum signed value by -1")
+            return self._trap_s(self.cdiv(aa, bb), bits)
+        bb = self.settle(b, bits)
+        if bb == 0:
+            self.fail("division by zero")
+        return self.settle(a, bits) // bb
+
+    def mod(self, a: int, b: int, signed: int, bits: int) -> int:
+        if signed:
+            bb = int(b)
+            if bb == 0:
+                self.fail("division by zero")
+            aa = int(a)
+            lo = -(1 << (bits - 1))
+            if self.trap and aa == lo and bb == -1:
+                self.fail("division of minimum signed value by -1")
+            return self.cmod(aa, bb)
+        bb = self.settle(b, bits)
+        if bb == 0:
+            self.fail("division by zero")
+        return self.settle(a, bits) % bb
+
+    def shl(self, a: int, b: int, signed: int, bits: int) -> int:
+        bb = int(b)
+        if signed:
+            if self.trap:
+                if bb < 0 or bb >= bits:
+                    self.fail("shift exponent out of range")
+                if int(a) < 0:
+                    self.fail("left shift of negative value")
+                return self._trap_s(int(a) << bb, bits)
+            return int(a) << bb
+        if self.trap and (bb < 0 or bb >= bits):
+            # unsigned shift range is defined only for 0..bits-1; out of range is UB
+            self.fail("shift exponent out of range")
+        if bb < 0:
+            bb = 0
+        return (int(a) << bb) & M150
+
+    def shr(self, a: int, b: int, signed: int, bits: int) -> int:
+        bb = int(b)
+        if signed:
+            if self.trap and (bb < 0 or bb >= bits):
+                self.fail("shift exponent out of range")
+            if bb < 0:
+                bb = 0
+            return int(a) >> bb
+        aa = self.settle(a, bits)
+        if self.trap and (bb < 0 or bb >= bits):
+            self.fail("shift exponent out of range")
+        if bb < 0:
+            bb = 0
+        return aa >> bb
+
+    def truth_s(self, v: int) -> bool:
+        return int(v) != 0
+
+    def truth_u(self, v: int, bits: int) -> bool:
+        return self.settle(v, bits) != 0
+
+    def cmp(self, op: str, a: int, b: int, signed: int, bits: int) -> int:
+        if signed:
+            aa, bb = int(a), int(b)
+        else:
+            aa, bb = self.settle(a, bits), self.settle(b, bits)
+        r = {
+            "<": aa < bb,
+            ">": aa > bb,
+            "<=": aa <= bb,
+            ">=": aa >= bb,
+            "==": aa == bb,
+            "!=": aa != bb,
+        }[op]
+        return 1 if r else 0
+
+    # --- memory ------------------------------------------------------------
+
+    def _check_buf(self, p: Ptr) -> Buf:
+        buf = p.buf
+        if buf.freed or (self.asan and id(buf.raw) not in self.live and buf.tag == "malloc"):
+            self.fail("use-after-free")
+        return buf
+
+    def _touch(self, p: object, i: int, es_write: bool) -> tuple[Buf, int, str]:
+        if p == 0 or p is None:
+            self.fail("null pointer dereference")
+        if not isinstance(p, Ptr):
+            self.fail("not a pointer")
+        buf = self._check_buf(p)
+        es = FMTSZ[p.fmt]
+        bo = p.bo + int(i) * es
+        if es_write and p.ro:
+            self.fail("write to read-only memory")
+        if bo < 0 or bo + es > buf.size:
+            side = "before" if bo < 0 else "after"
+            self.fail(f"out-of-bounds {('write' if es_write else 'read')} {side} the block")
+        return buf, bo, p.fmt
+
+    def rd(self, p: object, i: int) -> int:
+        if isinstance(p, Ptr) and p.fmt == "P":
+            buf, bo, _ = self._touch(p, i, False)
+            return buf.ptrs.get(bo, 0)  # type: ignore[return-value]
+        buf, bo, fmt = self._touch(p, i, False)
+        es = FMTSZ[fmt]
+        return struct.unpack(_STRUCT[fmt], buf.raw[bo : bo + es])[0]
+
+    def wr(self, p: object, i: int, v: object) -> object:
+        if isinstance(p, Ptr) and p.fmt == "P":
+            buf, bo, _ = self._touch(p, i, True)
+            buf.ptrs[bo] = v
+            return v
+        buf, bo, fmt = self._touch(p, i, True)
+        es = FMTSZ[fmt]
+        buf.raw[bo : bo + es] = struct.pack(_STRUCT[fmt], int(v))
+        return v
+
+    def slot(self, fmt: str, v: int = 0) -> Ptr:
+        es = FMTSZ[fmt]
+        buf = Buf(es, line=self.line, tag="slot")
+        self.live[id(buf.raw)] = buf
+        p = Ptr(buf, 0, fmt, False)
+        if fmt != "P":
+            buf.raw[:es] = struct.pack(_STRUCT[fmt], int(v))
+        else:
+            buf.ptrs[0] = v
+        return p
+
+    def arr(self, n: int, fmt: str) -> Ptr:
+        n = int(n)
+        if n < 0:
+            self.fail("negative array length")
+        es = FMTSZ[fmt]
+        buf = Buf(n * es, line=self.line, tag="array")
+        self.live[id(buf.raw)] = buf
+        return Ptr(buf, 0, fmt, False)
+
+    def cstr(self, data: bytes) -> Ptr:
+        if not data.endswith(b"\x00"):
+            data = data + b"\x00"
+        buf = Buf(len(data), ro=True, line=self.line, tag="string")
+        buf.raw[: len(data)] = data
+        buf.size = len(data)
+        self.live[id(buf.raw)] = buf
+        return Ptr(buf, 0, "b", True)
+
+    def _note_line(self, line: int | None) -> None:
+        if line:
+            self.line = int(line)
+
+    def malloc(self, n: int, line: int = 0) -> Ptr | int:
+        n = int(n)
+        self._note_line(line)
+        if n < 0:
+            self.fail("malloc of negative size")
+        buf = Buf(n, line=self.line, tag="malloc")
+        self.live[id(buf.raw)] = buf
+        return Ptr(buf, 0, "B", False)
+
+    def calloc(self, n: int, sz: int, line: int = 0) -> Ptr | int:
+        self._note_line(line)
+        return self.malloc(int(n) * int(sz), line)
+
+    def realloc(self, p: object, n: int, line: int = 0) -> Ptr | int:
+        n = int(n)
+        self._note_line(line)
+        if p == 0 or p is None:
+            return self.malloc(n, line)
+        if not isinstance(p, Ptr) or p.bo != 0:
+            self.fail("invalid realloc")
+        old = p.buf
+        if old.freed or id(old.raw) not in self.live:
+            self.fail("realloc of freed pointer")
+        nb = self.malloc(n, line)
+        assert isinstance(nb, Ptr)
+        m = min(old.size, n)
+        if m:
+            nb.buf.raw[:m] = old.raw[:m]
+        self.free(p, line)
+        return nb
+
+    def free(self, p: object, line: int = 0) -> int:
+        self._note_line(line)
+        if p == 0 or p is None:
+            return 0
+        if not isinstance(p, Ptr):
+            self.fail("free of non-pointer")
+        if not self.asan:
+            if p.buf.tag == "malloc" and not p.buf.freed:
+                p.buf.freed = True
+                self.live.pop(id(p.buf.raw), None)
+            return 0
+        if p.bo != 0:
+            self.fail("invalid free of interior pointer")
+        if p.buf.tag != "malloc":
+            self.fail("free of non-heap pointer")
+        if p.buf.freed or id(p.buf.raw) not in self.live:
+            self.fail("double free")
+        p.buf.freed = True
+        self.live.pop(id(p.buf.raw), None)
+        for mv in p.buf.views.values():
+            mv.release()
+        p.buf.views.clear()
+        return 0
+
+    def leaks(self) -> str:
+        if not self.asan:
+            return ""
+        items = [b for b in self.live.values() if b.tag == "malloc" and not b.freed]
+        if not items:
+            return ""
+        tot = sum(b.size for b in items)
+        parts = [f"line {b.line} ({b.size} B)" for b in items[:16]]
+        if len(items) > 16:
+            parts.append(f"... +{len(items) - 16} more")
+        return f"leaked {len(items)} block(s), {tot} byte(s): " + ", ".join(parts)
+
+    def cast(self, p: object, fmt: str) -> object:
+        if p == 0 or p is None:
+            return 0
+        if not isinstance(p, Ptr):
+            self.fail("cast of non-pointer")
+        return Ptr(p.buf, p.bo, fmt, p.ro)
+
+    def padd(self, p: object, k: int, fmt: str | None = None) -> object:
+        if p == 0 or p is None:
+            self.fail("null pointer arithmetic")
+        if not isinstance(p, Ptr):
+            self.fail("not a pointer")
+        es = FMTSZ[fmt or p.fmt]
+        return Ptr(p.buf, p.bo + int(k) * es, fmt or p.fmt, p.ro)
+
+    def psub(self, a: object, b: object) -> int:
+        if not isinstance(a, Ptr) or not isinstance(b, Ptr):
+            self.fail("pointer subtraction of non-pointers")
+        if a.buf.raw is not b.buf.raw:
+            self.fail("pointer subtraction of different objects")
+        es = FMTSZ[a.fmt]
+        return (a.bo - b.bo) // es
+
+    def peq(self, a: object, b: object) -> int:
+        if (a == 0 or a is None) and (b == 0 or b is None):
+            return 1
+        if a == 0 or a is None or b == 0 or b is None:
+            return 0
+        if isinstance(a, Ptr) and isinstance(b, Ptr):
+            return 1 if (a.buf.raw is b.buf.raw and a.bo == b.bo) else 0
+        return 0
+
+    # --- bytes / strings ---------------------------------------------------
+
+    def _pair(self, p: object) -> tuple[Buf, int]:
+        if p == 0 or p is None:
+            self.fail("null pointer")
+        if not isinstance(p, Ptr):
+            self.fail("not a pointer")
+        self._check_buf(p)
+        return p.buf, p.bo
+
+    def memcpy(self, dst: object, src: object, n: int) -> object:
+        n = int(n)
+        if n <= 0:
+            return dst
+        db, do = self._pair(dst)
+        sb, so = self._pair(src)
+        if isinstance(dst, Ptr) and dst.ro:
+            self.fail("write to read-only memory")
+        if do < 0 or so < 0 or do + n > db.size or so + n > sb.size:
+            self.fail("memcpy out of bounds")
+        db.raw[do : do + n] = sb.raw[so : so + n]
+        return dst
+
+    def memmove(self, dst: object, src: object, n: int) -> object:
+        n = int(n)
+        if n <= 0:
+            return dst
+        db, do = self._pair(dst)
+        sb, so = self._pair(src)
+        if isinstance(dst, Ptr) and dst.ro:
+            self.fail("write to read-only memory")
+        if do < 0 or so < 0 or do + n > db.size or so + n > sb.size:
+            self.fail("memmove out of bounds")
+        db.raw[do : do + n] = bytes(sb.raw[so : so + n])
+        return dst
+
+    def memset(self, dst: object, c: int, n: int) -> object:
+        n = int(n)
+        if n <= 0:
+            return dst
+        db, do = self._pair(dst)
+        if isinstance(dst, Ptr) and dst.ro:
+            self.fail("write to read-only memory")
+        if do < 0 or do + n > db.size:
+            self.fail("memset out of bounds")
+        db.raw[do : do + n] = bytes([int(c) & 255]) * n
+        return dst
+
+    def memcmp(self, a: object, b: object, n: int) -> int:
+        n = int(n)
+        if n <= 0:
+            return 0
+        ab, ao = self._pair(a)
+        bb, bo = self._pair(b)
+        if ao < 0 or bo < 0 or ao + n > ab.size or bo + n > bb.size:
+            self.fail("memcmp out of bounds")
+        for i in range(n):
+            d = ab.raw[ao + i] - bb.raw[bo + i]
+            if d:
+                return d
+        return 0
+
+    def _walk(self, p: Ptr) -> bytes:
+        buf, bo = p.buf, p.bo
+        self._check_buf(p)
+        if bo < 0 or bo >= buf.size:
+            self.fail("string pointer out of bounds")
+        end = buf.raw.find(0, bo, buf.size)
+        if end < 0:
+            self.fail("missing NUL terminator")
+        return bytes(buf.raw[bo:end])
+
+    def strlen(self, p: object) -> int:
+        if not isinstance(p, Ptr):
+            self.fail("strlen of non-pointer")
+        return len(self._walk(p))
+
+    def strcmp(self, a: object, b: object) -> int:
+        if not isinstance(a, Ptr) or not isinstance(b, Ptr):
+            self.fail("strcmp of non-pointer")
+        aa, bb = self._walk(a), self._walk(b)
+        if aa < bb:
+            return -1
+        if aa > bb:
+            return 1
+        return 0
+
+    def strncmp(self, a: object, b: object, n: int) -> int:
+        n = int(n)
+        if not isinstance(a, Ptr) or not isinstance(b, Ptr):
+            self.fail("strncmp of non-pointer")
+        aa, bb = self._walk(a)[:n], self._walk(b)[:n]
+        # compare at most n chars, stopping at NUL — _walk already stops at NUL
+        # If the string is longer than n, slice. If shorter, the NUL ended it.
+        # Correct strncmp also stops at n even if no NUL yet. Re-read raw.
+        ab, ao = self._pair(a)
+        bbv, bo = self._pair(b)
+        for i in range(n):
+            if ao + i >= ab.size or bo + i >= bbv.size:
+                self.fail("strncmp out of bounds")
+            ca, cb = ab.raw[ao + i], bbv.raw[bo + i]
+            if ca != cb or ca == 0:
+                return int(ca) - int(cb)
+        return 0
+
+    def strcpy(self, dst: object, src: object) -> object:
+        if not isinstance(src, Ptr):
+            self.fail("strcpy of non-pointer")
+        data = self._walk(src) + b"\x00"
+        return self.memcpy(dst, self._tmp_bytes(data), len(data))
+
+    def _tmp_bytes(self, data: bytes) -> Ptr:
+        buf = Buf(len(data), line=self.line, tag="tmp")
+        buf.raw[: len(data)] = data
+        self.live[id(buf.raw)] = buf
+        return Ptr(buf, 0, "B", True)
+
+    def strncpy(self, dst: object, src: object, n: int) -> object:
+        n = int(n)
+        if not isinstance(src, Ptr):
+            self.fail("strncpy of non-pointer")
+        raw = self._walk(src)
+        if len(raw) >= n:
+            blob = raw[:n]
+        else:
+            blob = raw + b"\x00" * (n - len(raw))
+        return self.memcpy(dst, self._tmp_bytes(blob), n)
+
+    def strcat(self, dst: object, src: object) -> object:
+        if not isinstance(dst, Ptr) or not isinstance(src, Ptr):
+            self.fail("strcat of non-pointer")
+        n = self.strlen(dst)
+        tail = self.padd(dst, n, "b")
+        self.strcpy(tail, src)
+        return dst
+
+    def strchr(self, s: object, c: int) -> object:
+        if not isinstance(s, Ptr):
+            self.fail("strchr of non-pointer")
+        c = int(c) & 255
+        buf, bo = self._pair(s)
+        i = bo
+        while i < buf.size:
+            if buf.raw[i] == c:
+                return Ptr(buf, i, s.fmt, s.ro)
+            if buf.raw[i] == 0:
+                return 0
+            i += 1
+        self.fail("strchr walked off the block")
+        return 0
+
+    def strstr(self, h: object, n: object) -> object:
+        if not isinstance(h, Ptr) or not isinstance(n, Ptr):
+            self.fail("strstr of non-pointer")
+        hay, ndl = self._walk(h), self._walk(n)
+        if ndl == b"":
+            return h
+        i = hay.find(ndl)
+        if i < 0:
+            return 0
+        return self.padd(h, i, h.fmt)
+
+    def atoi(self, p: object) -> int:
+        if not isinstance(p, Ptr):
+            self.fail("atoi of non-pointer")
+        buf, i = self._pair(p)
+        while i < buf.size and buf.raw[i] in (32, 9, 10, 13, 11, 12):
+            i += 1
+        if i >= buf.size:
+            return 0
+        sign = 1
+        if buf.raw[i] == 45:
+            sign = -1
+            i += 1
+        elif buf.raw[i] == 43:
+            i += 1
+        v = 0
+        while i < buf.size and 48 <= buf.raw[i] <= 57:
+            v = v * 10 + (buf.raw[i] - 48)
+            i += 1
+        return sign * v
+
+    # --- stdio -------------------------------------------------------------
+
+    def _read_fmt(self, fmt: object) -> bytes:
+        if isinstance(fmt, str):
+            return fmt.encode("latin1")
+        if isinstance(fmt, (bytes, bytearray)):
+            return bytes(fmt)
+        if isinstance(fmt, Ptr):
+            return self._walk(fmt)
+        self.fail("bad format string")
+        return b""
+
+    def _arg_int(self, a: object) -> int:
+        if isinstance(a, Ptr):
+            self.fail("integer format given a pointer")
+        return int(a)  # type: ignore[arg-type]
+
+    def format(self, fmt: object, args: tuple) -> bytes:
+        raw = self._read_fmt(fmt)
+        out = bytearray()
+        i = 0
+        ai = 0
+        n = len(raw)
+        while i < n:
+            if raw[i] != 37 or i + 1 >= n:
+                out.append(raw[i])
+                i += 1
+                continue
+            i += 1
+            if raw[i] == 37:
+                out.append(37)
+                i += 1
+                continue
+            flags = set()
+            while i < n and raw[i] in b"-+ #0":
+                flags.add(chr(raw[i]))
+                i += 1
+            width = -1
+            if i < n and raw[i] == 42:
+                width = self._arg_int(args[ai])
+                ai += 1
+                i += 1
+            else:
+                w = 0
+                saw = False
+                while i < n and 48 <= raw[i] <= 57:
+                    w = w * 10 + raw[i] - 48
+                    i += 1
+                    saw = True
+                if saw:
+                    width = w
+            prec = -1
+            if i < n and raw[i] == 46:
+                i += 1
+                if i < n and raw[i] == 42:
+                    prec = self._arg_int(args[ai])
+                    ai += 1
+                    i += 1
+                else:
+                    prec = 0
+                    while i < n and 48 <= raw[i] <= 57:
+                        prec = prec * 10 + raw[i] - 48
+                        i += 1
+            length = ""
+            if i + 1 < n and raw[i : i + 2] in (b"hh", b"ll"):
+                length = raw[i : i + 2].decode()
+                i += 2
+            elif i < n and raw[i] in b"hlz":
+                length = chr(raw[i])
+                i += 1
+            if i >= n:
+                self.fail("truncated format string")
+            spec = chr(raw[i])
+            i += 1
+            if ai >= len(args) and spec != "%":
+                self.fail(f"missing printf argument for %{spec}")
+            piece = self._conv(spec, length, flags, width, prec, args[ai] if args else 0)
+            if spec != "%":
+                ai += 1
+            out += piece
+        return bytes(out)
+
+    def _conv(self, spec: str, length: str, flags: set, width: int, prec: int, arg: object) -> bytes:
+        if spec in ("d", "i"):
+            bits = {"hh": 8, "h": 16, "": 32, "l": self.mlong, "ll": 64, "z": self.mlong}[length if length in ("hh", "h", "", "l", "ll", "z") else ""]
+            v = self.fit_s(self._arg_int(arg), bits, {8: "signed char", 16: "short", 32: "int", 64: "long"}.get(bits, "int"))
+            return self._pad_num(str(v), flags, width, signed=True)
+        if spec in ("u", "x", "X", "o"):
+            bits = {"hh": 8, "h": 16, "": 32, "l": self.mlong, "ll": 64, "z": self.mlong}.get(length, 32)
+            v = self.settle(self._arg_int(arg), bits)
+            base = {"u": 10, "o": 8, "x": 16, "X": 16}[spec]
+            body = format(v, {10: "d", 8: "o", 16: "x"}[base])
+            if spec == "X":
+                body = body.upper()
+            if "#" in flags and v != 0:
+                body = {"o": "0", "x": "0x", "X": "0X"}.get(spec, "") + body
+            return self._pad_num(body, flags, width, signed=False)
+        if spec == "c":
+            v = self._arg_int(arg) & 255
+            return self._pad_raw(bytes([v]), flags, width)
+        if spec == "s":
+            if isinstance(arg, Ptr):
+                data = self._walk(arg)
+            elif isinstance(arg, str):
+                data = arg.encode("latin1")
+            else:
+                self.fail("%s expects a string")
+                data = b""
+            if prec >= 0:
+                data = data[:prec]
+            return self._pad_raw(data, flags, width)
+        if spec == "p":
+            if arg == 0 or arg is None:
+                body = b"(nil)"
+            elif isinstance(arg, Ptr):
+                body = ("0x%x" % (id(arg.buf.raw) + arg.bo)).encode()
+            else:
+                body = ("0x%x" % int(arg)).encode()  # type: ignore[arg-type]
+            return self._pad_raw(body, flags, width)
+        self.fail(f"unsupported format %{spec}")
+        return b""
+
+    def _pad_num(self, body: str, flags: set, width: int, signed: bool) -> bytes:
+        sign = ""
+        if body.startswith("-"):
+            sign = "-"
+            body = body[1:]
+        elif "+" in flags and signed:
+            sign = "+"
+        elif " " in flags and signed:
+            sign = " "
+        raw = (sign + body).encode()
+        if width < 0 or len(raw) >= width:
+            return raw
+        pad = width - len(raw)
+        if "-" in flags:
+            return raw + b" " * pad
+        if "0" in flags:
+            return (sign + "0" * pad + body).encode() if sign else b"0" * pad + raw
+        return b" " * pad + raw
+
+    def _pad_raw(self, raw: bytes, flags: set, width: int) -> bytes:
+        if width < 0 or len(raw) >= width:
+            return raw
+        pad = b" " * (width - len(raw))
+        return raw + pad if "-" in flags else pad + raw
+
+    def _write(self, dest: object, data: bytes) -> int:
+        if dest is self.stdout or (isinstance(dest, FileObj) and dest.kind == "out"):
+            self.out += data
+            return len(data)
+        if dest is self.stderr or (isinstance(dest, FileObj) and dest.kind == "err"):
+            self.err += data
+            return len(data)
+        if isinstance(dest, FileObj) and dest.kind == "file" and dest.fh is not None:
+            dest.fh.write(data)
+            return len(data)
+        self.fail("bad FILE*")
+        return 0
+
+    def printf(self, fmt: object, *args: object) -> int:
+        return self._write(self.stdout, self.format(fmt, args))
+
+    def fprintf(self, stream: object, fmt: object, *args: object) -> int:
+        return self._write(stream, self.format(fmt, args))
+
+    def sprintf(self, dst: object, fmt: object, *args: object) -> int:
+        data = self.format(fmt, args) + b"\x00"
+        self.memcpy(dst, self._tmp_bytes(data), len(data))
+        return len(data) - 1
+
+    def snprintf(self, dst: object, n: int, fmt: object, *args: object) -> int:
+        data = self.format(fmt, args)
+        n = int(n)
+        if n <= 0:
+            return len(data)
+        take = data[: n - 1] + b"\x00"
+        self.memcpy(dst, self._tmp_bytes(take), len(take))
+        return len(data)
+
+    def puts(self, s: object) -> int:
+        if not isinstance(s, Ptr):
+            self.fail("puts of non-pointer")
+        data = self._walk(s) + b"\n"
+        self._write(self.stdout, data)
+        return 0
+
+    def putchar(self, c: int) -> int:
+        b = int(c) & 255
+        self._write(self.stdout, bytes([b]))
+        return b
+
+    def getchar(self) -> int:
+        if self.ip >= len(self.stdin):
+            return -1
+        c = self.stdin[self.ip]
+        self.ip += 1
+        return c
+
+    def fopen(self, path: object, mode: object) -> object:
+        if not isinstance(path, Ptr) or not isinstance(mode, Ptr):
+            self.fail("fopen expects strings")
+        p = self._walk(path).decode("latin1")
+        m = self._walk(mode).decode("latin1")
+        if "b" not in m:
+            m += "b"
+        try:
+            fh = open(p, m)
+        except OSError:
+            return 0
+        obj = FileObj("file", fh)
+        self.files.append(obj)
+        return obj
+
+    def fclose(self, f: object) -> int:
+        if isinstance(f, FileObj) and f.fh is not None:
+            f.fh.close()
+            f.fh = None
+            return 0
+        return -1
+
+    def fgetc(self, f: object) -> int:
+        if isinstance(f, FileObj) and f.kind == "out":
+            return self.getchar()
+        if not isinstance(f, FileObj) or f.fh is None:
+            self.fail("fgetc of bad FILE")
+        b = f.fh.read(1)
+        if not b:
+            return -1
+        return b[0]
+
+    def fputc(self, c: int, f: object) -> int:
+        b = bytes([int(c) & 255])
+        self._write(f, b)
+        return b[0]
+
+    def fread(self, ptr: object, size: int, nmemb: int, f: object) -> int:
+        size, nmemb = int(size), int(nmemb)
+        need = size * nmemb
+        if need <= 0:
+            return 0
+        if not isinstance(f, FileObj) or f.fh is None:
+            self.fail("fread of bad FILE")
+        data = f.fh.read(need)
+        if not data:
+            return 0
+        self.memcpy(ptr, self._tmp_bytes(data), len(data))
+        return len(data) // size if size else 0
+
+    def fwrite(self, ptr: object, size: int, nmemb: int, f: object) -> int:
+        size, nmemb = int(size), int(nmemb)
+        need = size * nmemb
+        if need <= 0:
+            return 0
+        buf, bo = self._pair(ptr)
+        if bo < 0 or bo + need > buf.size:
+            self.fail("fwrite out of bounds")
+        self._write(f, bytes(buf.raw[bo : bo + need]))
+        return nmemb
+
+    # --- misc --------------------------------------------------------------
+
+    def cabs(self, v: int) -> int:
+        v = int(v)
+        if self.trap and v == -2147483648:
+            self.fail("signed integer overflow")
+        return -v if v < 0 else v
+
+    def clabs(self, v: int) -> int:
+        return self.cabs(v)
+
+    def cexit(self, code: int) -> None:
+        self.exited = int(code)
+        raise SystemExit(int(code))
+
+    def cabort(self) -> None:
+        self.fail("abort")
+
+    def crand(self) -> int:
+        # Documented LCG, not glibc rand. Same sequence for a given srand seed.
+        self.rng = (1103515245 * self.rng + 12345) & 0x7FFFFFFF
+        return self.rng
+
+    def csrand(self, seed: int) -> int:
+        self.rng = int(seed) & 0xFFFFFFFF
+        return 0
+
+    def isdigit(self, c: int) -> int:
+        return 1 if 48 <= (int(c) & 255) <= 57 else 0
+
+    def isspace(self, c: int) -> int:
+        return 1 if int(c) in (32, 9, 10, 11, 12, 13) else 0
+
+    def isalpha(self, c: int) -> int:
+        ch = int(c) & 255
+        return 1 if (65 <= ch <= 90 or 97 <= ch <= 122) else 0
+
+    def isalnum(self, c: int) -> int:
+        return 1 if self.isalpha(c) or self.isdigit(c) else 0
+
+    def isupper(self, c: int) -> int:
+        ch = int(c) & 255
+        return 1 if 65 <= ch <= 90 else 0
+
+    def islower(self, c: int) -> int:
+        ch = int(c) & 255
+        return 1 if 97 <= ch <= 122 else 0
+
+    def tolower(self, c: int) -> int:
+        ch = int(c)
+        if 65 <= (ch & 255) <= 90:
+            return ch + 32
+        return ch
+
+    def toupper(self, c: int) -> int:
+        ch = int(c)
+        if 97 <= (ch & 255) <= 122:
+            return ch - 32
+        return ch
+
+    def assert_fail(self, file: object, line: int, expr: object) -> None:
+        fs = self._walk(file).decode("latin1") if isinstance(file, Ptr) else str(file)
+        es = self._walk(expr).decode("latin1") if isinstance(expr, Ptr) else str(expr)
+        self.file = fs
+        self.line = int(line)
+        self.fail(f"assertion failed: {es}")
+
+    def make_argv(self) -> Ptr:
+        strs = [self.cstr(a.encode("latin1", "replace")) for a in self._argv_strs]
+        buf = Buf(8 * (len(strs) + 1), line=0, tag="argv")
+        self.live[id(buf.raw)] = buf
+        for i, s in enumerate(strs):
+            buf.ptrs[i * 8] = s
+        buf.ptrs[len(strs) * 8] = 0
+        p = Ptr(buf, 0, "P", True)
+        self._argv_ptr = p
+        return p
+
+    def close_files(self) -> None:
+        for f in self.files:
+            if f.fh is not None:
+                try:
+                    f.fh.close()
+                except Exception:
+                    pass
+                f.fh = None
+
+
+def install(rt: RT | None = None) -> RT:
+    """One runtime per process, reused if cpyast_rt is already registered."""
+    existing = sys.modules.get("cpyast_rt")
+    if isinstance(existing, RT):
+        return existing
+    obj = rt or RT()
+    sys.modules["cpyast_rt"] = obj
+    return obj
