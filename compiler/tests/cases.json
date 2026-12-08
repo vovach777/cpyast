@@ -833,6 +833,126 @@
   "expect_rc": "nonzero"
  },
  {
+  "name": "goto_h_into_if",
+  "src": "c/goto_h_into_if.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_h_into_if.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_h_infloops",
+  "src": "c/goto_h_infloops.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_h_infloops.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_h_addr_local",
+  "src": "c/goto_h_addr_local.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_h_addr_local.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_h_mixed_range",
+  "src": "c/goto_h_mixed_range.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_h_mixed_range.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_h_state_machine",
+  "src": "c/goto_h_state_machine.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_h_state_machine.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_h_static_goto",
+  "src": "c/goto_h_static_goto.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/goto_h_static_goto.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "goto_h_asan_in_auto",
+  "src": "c/goto_h_asan_in_auto.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "after the block",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "goto_h_trap_in_auto",
+  "src": "c/goto_h_trap_in_auto.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "does not fit",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "float_arith",
+  "src": "c/float_arith.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/float_arith.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "float_memory",
+  "src": "c/float_memory.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/float_memory.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "float_math",
+  "src": "c/float_math.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/float_math.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "float_sloane_2frames",
+  "src": "c/float_sloane_2frames.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/float_sloane_2frames.out",
+  "expect_rc": 0
+ },
+ {
   "name": "palic89_typed_enc_noise_63x65",
   "src": "c/palic89_typed_enc_noise_63x65.c",
   "args": [],

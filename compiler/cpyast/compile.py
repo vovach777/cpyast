@@ -7,7 +7,9 @@ A forward goto that does not enter a loop, switch, or if is a local flag.
 A backward goto, a jump into a loop or switch, or Duff's device is a local
 program counter in that function only. Integer rules are the ones in the cpyast spec,
 not the otcc dialect: signed values are unbounded until a landing point,
-unsigned values stay in the 2**150 ring.
+unsigned values stay in the 2**150 ring. float is np.float32 after every
+operation (C promotion, not NumPy's); double is a Python float.
+--float-eval=double keeps float in a Python float and rounds only on store.
 """
 
 from __future__ import annotations
@@ -46,6 +48,8 @@ class Ty:
             return "void"
         if self.kind == "int":
             return self.name or "int"
+        if self.kind == "float":
+            return self.name or "float"
         if self.kind == "ptr":
             return (self.pointee.pretty() if self.pointee else "void") + " *"
         if self.kind == "arr":
@@ -75,6 +79,8 @@ class Ty:
             )
         if self.kind == "int":
             return ("int", self.signed, self.bits, self.rank, self.name)
+        if self.kind == "float":
+            return ("float", self.bits, self.name)
         if self.kind in ("struct", "union"):
             return (
                 self.kind,
@@ -209,6 +215,21 @@ BUILTIN_FUNCS = {
     "tolower": "tolower",
     "toupper": "toupper",
     "__cpyast_assert_fail": "assert_fail",
+    "sqrt": "m_sqrt",
+    "sin": "m_sin",
+    "cos": "m_cos",
+    "tan": "m_tan",
+    "atan": "m_atan",
+    "atan2": "m_atan2",
+    "exp": "m_exp",
+    "log": "m_log",
+    "pow": "m_pow",
+    "floor": "m_floor",
+    "ceil": "m_ceil",
+    "fabs": "m_fabs",
+    "fmod": "m_fmod",
+    "isnan": "m_isnan",
+    "isinf": "m_isinf",
 }
 
 BUILTIN_OBJS = {"stdout": "stdout", "stderr": "stderr"}
@@ -274,10 +295,11 @@ def _walk_addr(node: c_ast.Node | None, acc: set[str]) -> None:
 
 
 class Compiler:
-    def __init__(self, mlong: int = 64, trap: bool = False, asan: bool = True):
+    def __init__(self, mlong: int = 64, trap: bool = False, asan: bool = True, float_eval: str = "float"):
         self.mlong = 32 if mlong == 32 else 64
         self.trap = trap
         self.asan = asan
+        self.float_eval = "double" if float_eval == "double" else "float"
         self.typedefs: dict[str, Ty] = {}
         self.tags: dict[tuple[str, str], Ty] = {}
         self.anon_i = 0
@@ -327,6 +349,8 @@ class Compiler:
         # not mask them again.
         self.bounded: dict[int, int] = {}
         self.nonneg_expr: set[int] = set()
+        self.uses_float = False
+        self.f32_hoist: dict[tuple, str] = {}
         self._init_types()
         self._seed_builtins()
 
@@ -351,6 +375,8 @@ class Compiler:
         self.LLONG = I(True, 64, 5, "long long")
         self.ULLONG = I(False, 64, 5, "unsigned long long")
         self.SIZE = self.ULONG
+        self.FLOAT = Ty("float", bits=32, name="float")
+        self.DOUBLE = Ty("float", bits=64, name="double")
 
     def _seed_builtins(self) -> None:
         for name, meth in BUILTIN_OBJS.items():
@@ -370,6 +396,8 @@ class Compiler:
             return "B"
         if ty.kind == "arr":
             return self.fmt(ty.pointee)  # type: ignore[arg-type]
+        if ty.kind == "float":
+            return "f" if ty.bits <= 32 else "d"
         if ty.name == "_Bool":
             return "B"
         table = {
@@ -494,7 +522,7 @@ class Compiler:
             if kind == "ptr":
                 return "P"
             return "B"
-        if self._is_int(ty):
+        if self._is_int(ty) or ty.kind == "float":
             return self.fmt(ty)
         return "B"
 
@@ -557,7 +585,7 @@ class Compiler:
         assert lv.index is not None
         if lv.kind in ("byte", "pref"):
             return self._padd_bytes(lv.base, lv.index)
-        if self._is_int(lv.ty):
+        if self._is_int(lv.ty) or lv.ty.kind == "float":
             return self.rt("padd", [lv.base, lv.index, self.const(self.fmt(lv.ty))])
         if lv.ty.kind in ("ptr", "func"):
             return self.rt("padd", [lv.base, lv.index, self.const("P")])
@@ -571,7 +599,7 @@ class Compiler:
         elem = self.resolve(bty.pointee)
         if elem.kind in ("void", "opaque"):
             self.err("cannot index incomplete type", node)
-        if self._is_int(elem) or elem.kind in ("ptr", "func"):
+        if self._is_int(elem) or elem.kind == "float" or elem.kind in ("ptr", "func"):
             et = elem if elem.kind != "func" else self.pointer(elem)
             return LV("mem", et, base=base, index=idx)
         if elem.kind == "arr":
@@ -829,8 +857,9 @@ class Compiler:
         e, t = self.gen_expr(expr)
         dst = fty if fty.kind != "func" else self.pointer(fty)
         val = self.convert(e, t, dst, False, expr)
-        if self._is_int(fty):
-            val = self.finish_store(fty, val)
+        if self._is_int(fty) or fty.kind == "float":
+            if self._is_int(fty):
+                val = self.finish_store(fty, val)
             return self._byte_store_stmts(addr, self.const(off), fty, val)
         return [ast.Expr(value=self.rt("pstore", [addr, self.const(off), val]))]
 
@@ -852,8 +881,9 @@ class Compiler:
         e, t = self.gen_expr(expr)
         dst = elem if elem.kind != "func" else self.pointer(elem)
         val = self.convert(e, t, dst, False, expr)
-        if self._is_int(elem):
-            val = self.finish_store(elem, val)
+        if self._is_int(elem) or elem.kind == "float":
+            if self._is_int(elem):
+                val = self.finish_store(elem, val)
             if scalar_view:
                 return self.store_stmts(LV("mem", elem, base=addr, index=self.const(i)), val)
             return self._byte_store_stmts(addr, self.const(i * self.sizeof(elem)), elem, val)
@@ -907,8 +937,9 @@ class Compiler:
                 e, t = self.gen_expr(expr)
                 dst = fty if fty.kind != "func" else self.pointer(fty)
                 val = self.convert(e, t, dst, False, expr)
-                if self._is_int(fty):
-                    val = self.finish_store(fty, val)
+                if self._is_int(fty) or fty.kind == "float":
+                    if self._is_int(fty):
+                        val = self.finish_store(fty, val)
                     stmts.extend(self._byte_store_stmts(addr, self.const(off), fty, val))
                 else:
                     stmts.append(ast.Expr(value=self.rt("pstore", [addr, self.const(off), val])))
@@ -947,7 +978,7 @@ class Compiler:
             return self.leaf_info(ty.pointee)  # type: ignore[arg-type]
         if ty.kind == "ptr" or ty.kind == "func":
             return "ptr", ty
-        if ty.kind == "int" or ty.name == "_Bool":
+        if ty.kind == "int" or ty.name == "_Bool" or ty.kind == "float":
             return "scalar", ty
         return "agg", ty
 
@@ -1396,8 +1427,12 @@ class Compiler:
             return self.VOID
         if "_Bool" in names:
             return self.BOOL
-        if "float" in names or "double" in names:
-            self.err("float/double are not in this milestone", node)
+        if "float" in names:
+            self.uses_float = True
+            return self.FLOAT
+        if "double" in names:
+            self.uses_float = True
+            return self.DOUBLE
         if "struct" in names or "union" in names or "enum" in names:
             # pycparser usually hands these as Struct/Union/Enum nodes, not names.
             self.err("struct/union/enum are not in this milestone (M3)", node)
@@ -1628,6 +1663,8 @@ class Compiler:
             src = self.pointer(src)
         if dst.kind == "arr":
             self.err("cannot convert to an array", node)
+        if src.kind == "float" or dst.kind == "float":
+            return self._convert_float(expr, src, dst, explicit, node)
         if same(src, dst) or (src.kind == dst.kind == "int" and src.signed == dst.signed and src.bits == dst.bits and src.rank == dst.rank):
             return expr
         if dst.kind == "void":
@@ -1679,6 +1716,153 @@ class Compiler:
             self.conv_int(be, bt, win, True),
             win,
         )
+
+    def _convert_float(self, expr: ast.expr, src: Ty, dst: Ty, explicit: bool, node: object | None) -> ast.expr:
+        self.uses_float = True
+        if dst.kind == "void":
+            return expr
+        if dst.kind == "int":
+            if src.kind != "float":
+                self.err(f"cannot convert {src.pretty()} to {dst.pretty()}", node)
+            return self._float_to_int(expr, src, dst)
+        if dst.kind == "float":
+            if src.kind not in ("float", "int"):
+                self.err(f"cannot convert {src.pretty()} to {dst.pretty()}", node)
+            return self._to_float_dst(expr, src, dst)
+        self.err(f"cannot convert {src.pretty()} to {dst.pretty()}", node)
+        raise AssertionError
+
+    def _float_to_int(self, expr: ast.expr, src: Ty, dst: Ty) -> ast.expr:
+        if dst.name == "_Bool":
+            return ast.IfExp(test=self.as_bool(expr, src), body=self.const(1), orelse=self.const(0))
+        iv = ast.Call(func=self.nm("int"), args=[expr], keywords=[])
+        if dst.signed:
+            return self.finish_store(dst, iv)
+        return self.mask_n(iv, dst.bits)
+
+    def _to_float_dst(self, expr: ast.expr, src: Ty, dst: Ty) -> ast.expr:
+        if dst.bits >= 64:
+            return self._as_f64(expr, src)
+        if src.kind == "float" and src.bits <= 32 and self.float_eval != "double":
+            return expr
+        return self._round_store_f32(expr)
+
+    def _as_f64(self, expr: ast.expr, ty: Ty) -> ast.expr:
+        if ty.kind == "float" and ty.bits >= 64:
+            return expr
+        if ty.kind == "float" and ty.bits <= 32 and self.float_eval == "double":
+            return expr
+        if ty.kind == "int" and isinstance(expr, ast.Constant) and type(expr.value) is int:
+            return self.const(float(expr.value))
+        return ast.Call(func=self.nm("float"), args=[expr], keywords=[])
+
+    def _as_f32(self, expr: ast.expr, ty: Ty) -> ast.expr:
+        self.uses_float = True
+        if ty.kind == "float" and ty.bits <= 32:
+            return expr
+        if isinstance(expr, ast.Constant) and type(expr.value) is int:
+            return self.nm(self._hoist_f32(str(expr.value), False))
+        if isinstance(expr, ast.Constant) and type(expr.value) is float:
+            return self.nm(self._hoist_f32(ast.unparse(expr), False))
+        return self._np32(expr)
+
+    def _np32(self, expr: ast.expr) -> ast.expr:
+        self.uses_float = True
+        return ast.Call(
+            func=ast.Attribute(value=self.nm("_np"), attr="float32", ctx=ast.Load()),
+            args=[expr],
+            keywords=[],
+        )
+
+    def _round_store_f32(self, expr: ast.expr) -> ast.expr:
+        self.uses_float = True
+        if isinstance(expr, ast.Constant) and type(expr.value) is int:
+            return self.nm(self._hoist_f32(str(expr.value), self.float_eval == "double"))
+        if isinstance(expr, ast.Constant) and type(expr.value) is float:
+            return self.nm(self._hoist_f32(ast.unparse(expr), self.float_eval == "double"))
+        wrapped = self._np32(expr)
+        if self.float_eval == "double":
+            return ast.Call(func=self.nm("float"), args=[wrapped], keywords=[])
+        return wrapped
+
+    def _hoist_f32(self, spelling: str, rounded: bool) -> str:
+        key = (bool(rounded), spelling)
+        got = self.f32_hoist.get(key)
+        if got is not None:
+            return got
+        name = f"_F{len(self.f32_hoist)}"
+        while name in self.used_py:
+            name = f"_F{len(self.f32_hoist)}_{len(self.used_py)}"
+        self.used_py.add(name)
+        self.f32_hoist[key] = name
+        self.uses_float = True
+        return name
+
+    def _py_num(self, spelling: str) -> ast.expr:
+        sp = spelling.strip()
+        if sp[:2].lower() == "0x":
+            return self.const(float.fromhex(sp))
+        try:
+            expr = ast.parse(sp, mode="eval").body
+        except SyntaxError:
+            expr = self.const(float(sp))
+        if isinstance(expr, ast.Constant):
+            return expr
+        return self.const(float(sp))
+
+    def _gen_float_const(self, node: c_ast.Constant) -> tuple[ast.expr, Ty]:
+        self.uses_float = True
+        raw = node.value.strip()
+        body = raw[:-1] if raw and raw[-1] in "fFlL" else raw
+        if node.type == "float":
+            rounded = self.float_eval == "double"
+            return self.nm(self._hoist_f32(body, rounded)), self.FLOAT
+        return self._py_num(body), self.DOUBLE
+
+    def _uac_float(self, ae: ast.expr, at: Ty, be: ast.expr, bt: Ty) -> tuple[ast.expr, ast.expr, Ty]:
+        self.uses_float = True
+        wide = (at.kind == "float" and at.bits >= 64) or (bt.kind == "float" and bt.bits >= 64)
+        if wide:
+            return self._as_f64(ae, at), self._as_f64(be, bt), self.DOUBLE
+        if self.float_eval == "double":
+            return self._as_f64(ae, at), self._as_f64(be, bt), self.FLOAT
+        return self._as_f32(ae, at), self._as_f32(be, bt), self.FLOAT
+
+    def _gen_float_bin(self, op: str, ae: ast.expr, at: Ty, be: ast.expr, bt: Ty, node: object) -> tuple[ast.expr, Ty]:
+        if op not in ("+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!="):
+            self.err(f"'{op}' on {at.pretty()} and {bt.pretty()}", node)
+        if op == "%":
+            self.err("remainder is not defined on floating types", node)
+        ae, be, ty = self._uac_float(ae, at, be, bt)
+        produced = self._float_op(op, ae, be, ty, node)
+        if op in ("<", ">", "<=", ">=", "==", "!="):
+            return produced, self.INT
+        return produced, ty
+
+    def _float_op(self, op: str, ae: ast.expr, be: ast.expr, ty: Ty, node: object) -> ast.expr:
+        cmp_cls = self._CMP_AST.get(op)
+        if cmp_cls is not None:
+            cmp = ast.Compare(left=ae, ops=[cmp_cls()], comparators=[be])
+            return ast.IfExp(test=cmp, body=self.const(1), orelse=self.const(0))
+        if op == "/":
+            if ty.bits >= 64 or self.float_eval == "double":
+                return self.rt("fdiv", [ae, be])
+            return ast.BinOp(left=ae, op=ast.Div(), right=be)
+        arith = self._ARITH_AST.get(op)
+        if arith is None:
+            self.err(f"'{op}' on float", node)
+        return ast.BinOp(left=ae, op=arith(), right=be)
+
+    def _mem_float(self, expr: ast.expr, ty: Ty) -> ast.expr:
+        if ty.kind == "float" and ty.bits <= 32 and self.float_eval != "double":
+            return self._np32(expr)
+        return expr
+
+    def _float_zero(self, ty: Ty) -> ast.expr:
+        self.uses_float = True
+        if ty.bits >= 64 or self.float_eval == "double":
+            return self.const(0.0)
+        return self.nm(self._hoist_f32("0.0", False))
 
     def as_bool(self, expr: ast.expr, ty: Ty) -> ast.expr:
         # A comparison or &&/|| is already a condition. Do not wrap it in `!= 0`.
@@ -1851,6 +2035,8 @@ class Compiler:
             return expr, self.array(self.CHAR, len(blob))
         if node.type == "char":
             return self.const(decode_char(node.value)), self.INT
+        if node.type in ("float", "double"):
+            return self._gen_float_const(node)
         val, ty = self.classify_int(node.value, node)
         return self.const(val), ty
 
@@ -1864,6 +2050,9 @@ class Compiler:
             return self.nm(sym.py), sym.ty
         if sym.escaped and sym.ty.kind == "int":
             return self.rt("rd", [self.nm(sym.py), self.const(0)]), sym.ty
+        if sym.escaped and sym.ty.kind == "float":
+            loaded = self._mv_load(self.nm(sym.py), self.const(0))
+            return self._mem_float(loaded, sym.ty), sym.ty
         return self.nm(sym.py), sym.ty
 
     def gen_unary(self, node: c_ast.UnaryOp) -> tuple[ast.expr, Ty]:
@@ -1897,6 +2086,10 @@ class Compiler:
         if op == "+":
             e, t = self.promote(e, t)
             return e, t
+        if t.kind == "float":
+            if op == "-":
+                return ast.UnaryOp(op=ast.USub(), operand=e), t
+            self.err(f"unary '{op}' on {t.pretty()}", node)
         if t.kind != "int":
             self.err(f"unary '{op}' on {t.pretty()}", node)
         e, t = self.promote(e, t)
@@ -1960,6 +2153,8 @@ class Compiler:
             return self.ptr_cmp(op, ae, at, be, bt, node), self.INT
         if op in ("<<", ">>"):
             return self.gen_shift(op, ae, at, be, bt, node)
+        if at.kind == "float" or bt.kind == "float":
+            return self._gen_float_bin(op, ae, at, be, bt, node)
         if at.kind != "int" or bt.kind != "int":
             self.err(f"'{op}' on {at.pretty()} and {bt.pretty()}", node)
         ae, be, ty = self.uac(ae, at, be, bt)
@@ -1996,7 +2191,7 @@ class Compiler:
             if pe.kind not in ("void", "func"):
                 want = self.sizeof(pe) if pe.kind != "arr" else self.sizeof(pe)
                 view = self._view_fmt(pe)
-                got = {"b": 1, "B": 1, "h": 2, "H": 2, "i": 4, "I": 4, "q": 8, "Q": 8, "P": 8}.get(view, 1)
+                got = {"b": 1, "B": 1, "h": 2, "H": 2, "i": 4, "I": 4, "q": 8, "Q": 8, "P": 8, "f": 4, "d": 8}.get(view, 1)
                 if got and want != got:
                     scale = want // got
             if scale != 1:
@@ -2166,6 +2361,8 @@ class Compiler:
             if bt.kind != "ptr" and isinstance(be, ast.Constant) and be.value == 0:
                 be = self.const(0)
             at = bt = ty
+        elif at.kind == "float" or bt.kind == "float":
+            ae, be, ty = self._uac_float(ae, at, be, bt)
         else:
             ty = at
         return ast.IfExp(test=self.as_bool(ce, ct), body=ae, orelse=be), ty
@@ -2186,6 +2383,8 @@ class Compiler:
             if self._is_agg(ty):
                 return LV("addr", ty, py=sym.py, sym=sym, base=self.nm(sym.py), index=self.const(0))
             if sym.escaped and ty.kind == "int":
+                return LV("mem", ty, py=sym.py, sym=sym, base=self.nm(sym.py), index=self.const(0))
+            if sym.escaped and ty.kind == "float":
                 return LV("mem", ty, py=sym.py, sym=sym, base=self.nm(sym.py), index=self.const(0))
             return LV("name", ty, py=sym.py, sym=sym)
         if isinstance(node, c_ast.UnaryOp) and node.op == "*":
@@ -2266,18 +2465,18 @@ class Compiler:
             return self.rt("pload", [lv.base, lv.index])
         if lv.kind == "byte":
             assert lv.base is not None and lv.index is not None
-            return self._tag_load(self._byte_load(lv.base, lv.index, lv.ty), lv.ty)
+            return self._mem_float(self._tag_load(self._byte_load(lv.base, lv.index, lv.ty), lv.ty), lv.ty)
         assert lv.base is not None and lv.index is not None
         if lv.ty.kind in ("ptr", "func", "arr", "struct", "union"):
             if lv.ty.kind in ("arr", "struct", "union"):
                 return self._lv_addr(lv)
             return self._mv_load(lv.base, lv.index)
         if self._mv_ok(lv.ty):
-            return self._tag_load(self._mv_load(lv.base, lv.index), lv.ty)
+            return self._mem_float(self._tag_load(self._mv_load(lv.base, lv.index), lv.ty), lv.ty)
         return self._tag_load(self.rt("rd", [lv.base, lv.index]), lv.ty)
 
     def _mv_ok(self, ty: Ty) -> bool:
-        return ty.kind == "int" or ty.name == "_Bool"
+        return ty.kind == "int" or ty.name == "_Bool" or ty.kind == "float"
 
     def _ix(self, base: ast.expr, index: ast.expr, write: bool) -> ast.expr:
         """Index expression. A raw memoryview wraps a negative index; a Ptr does not.
@@ -2520,6 +2719,8 @@ class Compiler:
             at.kind in ("ptr", "arr") or bt.kind in ("ptr", "arr")
         ):
             return self.ptr_arith(op, ae, at, be, bt, node)
+        if at.kind == "float" or bt.kind == "float":
+            return self._gen_float_bin(op, ae, at, be, bt, node)
         if at.kind != "int" or bt.kind != "int":
             self.err(f"'{op}' on {at.pretty()}", node)
         ae2, be2, ty = self.uac(ae, at, be, bt)
@@ -2589,6 +2790,10 @@ class Compiler:
     def vararg(self, e: ast.expr, t: Ty) -> ast.expr:
         if t.kind == "ptr":
             return e
+        if t.kind == "float":
+            if t.bits >= 64 or self.float_eval == "double":
+                return e
+            return ast.Call(func=self.nm("float"), args=[e], keywords=[])
         e, t = self.promote(e, t)
         if t.kind == "int" and not t.signed:
             return self.mask_n(e, t.bits)
@@ -2704,6 +2909,12 @@ class Compiler:
             base, _ = arg(0)
             compar, _ = arg(3)
             return self.rt("qsort", [base, narg(1, self.SIZE), narg(2, self.SIZE), compar]), self.VOID
+        if meth in ("m_sqrt", "m_sin", "m_cos", "m_tan", "m_atan", "m_exp", "m_log", "m_fabs", "m_floor", "m_ceil"):
+            return self.rt(meth, [narg(0, self.DOUBLE)]), self.DOUBLE
+        if meth in ("m_atan2", "m_pow", "m_fmod"):
+            return self.rt(meth, [narg(0, self.DOUBLE), narg(1, self.DOUBLE)]), self.DOUBLE
+        if meth in ("m_isnan", "m_isinf"):
+            return self.rt(meth, [narg(0, self.DOUBLE)]), self.INT
         self.err(f"builtin {meth} is not wired", node)
         raise AssertionError
 
@@ -3673,6 +3884,8 @@ class Compiler:
     def gen_return(self, node: c_ast.Return) -> list[ast.stmt]:
         assert self.func_ret is not None
         if node.expr is None:
+            if self.func_ret.kind == "float":
+                return self.mark(node) + [ast.Return(value=self._float_zero(self.func_ret))]
             if self.func_ret.kind != "void":
                 return self.mark(node) + [ast.Return(value=self.const(0))]
             return self.mark(node) + [ast.Return(value=None)]
@@ -3716,11 +3929,11 @@ class Compiler:
         static = "static" in storage and self.func is not None
         if static:
             py = self.fresh(f"{self.func}_{name}")
-            sym = Sym(name, py, ty, "static", escaped=name in self.escapes and ty.kind == "int")
+            sym = Sym(name, py, ty, "static", escaped=name in self.escapes and ty.kind in ("int", "float"))
             self.scope.define_new(name, sym) if False else self.scope.table.__setitem__(name, sym)
             self.emit_static(sym, decl)
             return []
-        escaped = name in self.escapes and ty.kind == "int"
+        escaped = name in self.escapes and ty.kind in ("int", "float")
         py = self.fresh(name)
         sym = Sym(name, py, ty, "local", escaped=escaped)
         self.scope.table[name] = sym
@@ -3770,8 +3983,20 @@ class Compiler:
             return stmts
         if ty.kind == "func":
             return []
+        if sym.escaped and ty.kind == "float":
+            init_v: ast.expr = self._float_zero(ty)
+            if decl.init is not None:
+                e, t = self.gen_expr(decl.init)
+                init_v = self.convert(e, t, ty, False, decl)
+            stmts.append(
+                ast.Assign(
+                    targets=[self.nm(py, ast.Store())],
+                    value=self.rt("slot", [self.const(self.fmt(ty)), init_v]),
+                )
+            )
+            return stmts
         if sym.escaped and ty.kind == "int":
-            init_v: ast.expr = self.const(0)
+            init_v = self.const(0)
             if decl.init is not None:
                 e, t = self.gen_expr(decl.init)
                 init_v = self.finish_store(ty, self.convert(e, t, ty, False, decl))
@@ -3793,7 +4018,7 @@ class Compiler:
                 value = self.convert(e, t, ty, False, decl)
                 value = self.finish_store(ty, value) if ty.kind == "int" else value
         else:
-            value = self.const(0)
+            value = self._float_zero(ty) if ty.kind == "float" else self.const(0)
         if sym.kind in ("global", "static"):
             self.globals_assigned.add(py)
         if ty.kind == "int":
@@ -3833,7 +4058,7 @@ class Compiler:
                 # already registered; ignore empty
                 if not isinstance(ext, (c_ast.Decl, c_ast.FuncDef)):
                     pass
-        body = self._preamble_rt() + [self._preamble_m150(), self._preamble_lmap()] + self.funcs_ast + self.inits
+        body = self._preamble_rt() + self._preamble_float() + [self._preamble_m150(), self._preamble_lmap()] + self.funcs_ast + self.inits
         if self.main_py is not None:
             body.append(self._preamble_entry())
         if not self.funcs_ast and not self.inits:
@@ -3899,6 +4124,90 @@ class Compiler:
                 )
             )
         return got
+
+    def _preamble_float(self) -> list[ast.stmt]:
+        if not self.uses_float:
+            return []
+        self._require_numpy()
+        self.used_py.add("_np")
+        imp = ast.Try(
+            body=[ast.Import(names=[ast.alias(name="numpy", asname="_np")])],
+            handlers=[
+                ast.ExceptHandler(
+                    type=self.nm("ImportError"),
+                    name=None,
+                    body=[
+                        ast.Raise(
+                            exc=ast.Call(
+                                func=self.nm("SystemExit"),
+                                args=[self.const("cpyast requires NumPy 2")],
+                                keywords=[],
+                            ),
+                            cause=None,
+                        )
+                    ],
+                )
+            ],
+            orelse=[],
+            finalbody=[],
+        )
+        ver = ast.Attribute(value=self.nm("_np"), attr="__version__", ctx=ast.Load())
+        major = ast.Call(
+            func=self.nm("int"),
+            args=[
+                ast.Subscript(
+                    value=ast.Call(
+                        func=ast.Attribute(value=ver, attr="split", ctx=ast.Load()),
+                        args=[self.const(".")],
+                        keywords=[],
+                    ),
+                    slice=self.const(0),
+                    ctx=ast.Load(),
+                )
+            ],
+            keywords=[],
+        )
+        check = ast.If(
+            test=ast.Compare(left=major, ops=[ast.Lt()], comparators=[self.const(2)]),
+            body=[
+                ast.Raise(
+                    exc=ast.Call(
+                        func=self.nm("SystemExit"),
+                        args=[self.const("cpyast requires NumPy 2")],
+                        keywords=[],
+                    ),
+                    cause=None,
+                )
+            ],
+            orelse=[],
+        )
+        seterr = ast.Expr(
+            value=ast.Call(
+                func=ast.Attribute(value=self.nm("_np"), attr="seterr", ctx=ast.Load()),
+                args=[],
+                keywords=[ast.keyword(arg="all", value=self.const("ignore"))],
+            )
+        )
+        consts: list[ast.stmt] = []
+        for (rounded, spelling), name in self.f32_hoist.items():
+            call: ast.expr = ast.Call(
+                func=ast.Attribute(value=self.nm("_np"), attr="float32", ctx=ast.Load()),
+                args=[self._py_num(spelling)],
+                keywords=[],
+            )
+            if rounded:
+                call = ast.Call(func=self.nm("float"), args=[call], keywords=[])
+            consts.append(ast.Assign(targets=[self.nm(name, ast.Store())], value=call))
+        return [imp, check, seterr, *consts]
+
+    def _require_numpy(self) -> None:
+        try:
+            import numpy as np
+        except ImportError as e:
+            raise CError(f"{self.file}:1:1: error: cpyast requires NumPy 2 ({e})") from e
+        major = int(str(np.__version__).split(".", 1)[0])
+        if major < 2:
+            raise CError(f"{self.file}:1:1: error: cpyast requires NumPy 2, found {np.__version__}")
 
     def _preamble_m150(self) -> ast.stmt:
         return ast.Assign(targets=[self.nm("_M150", ast.Store())], value=self.const((1 << 150) - 1))
@@ -3967,7 +4276,7 @@ class Compiler:
         existing = self.global_scope.here(name) if name else None
         if existing is None:
             py = self.fresh(name)
-            escaped = name in self.escapes and ty.kind == "int"
+            escaped = name in self.escapes and ty.kind in ("int", "float")
             sym = Sym(name, py, ty, "global", escaped=escaped, init=decl.init, defined="extern" not in storage or decl.init is not None)
             if "extern" in storage and decl.init is None:
                 sym.defined = False
@@ -4647,7 +4956,7 @@ class Compiler:
             pname = pnode.name or "arg"
             if self.scope.here(pname):
                 self.err(f"redefinition of parameter '{pname}'", pnode)
-            escaped = pname in self.escapes and pty.kind == "int"
+            escaped = pname in self.escapes and pty.kind in ("int", "float")
             if escaped:
                 raw = self.fresh("_a_" + pname, "")
                 # fresh with prefix "" still adds prefix logic. force a name:
@@ -4690,7 +4999,10 @@ class Compiler:
             self.main_params = len(cparams)
         body = bindings + self._emit_body(fn)
         if fty.ret.kind != "void" and not self._is_agg(fty.ret) and not self._tail_returns(body):
-            body.append(ast.Return(value=self.const(0)))
+            if fty.ret.kind == "float":
+                body.append(ast.Return(value=self._float_zero(fty.ret)))
+            else:
+                body.append(ast.Return(value=self.const(0)))
         if not body:
             body = [ast.Pass()]
         if self.globals_assigned:
@@ -4747,6 +5059,262 @@ _HEADER = '''# generated by cpyast — C translated to a Python ast.Module
 '''
 
 
+_KW_DECL = frozenset(
+    """
+void char short int long float double signed unsigned _Bool _Complex
+struct union enum const volatile restrict extern static auto register
+inline typedef __int128 _Alignas _Alignof _Atomic
+""".split()
+)
+
+
+def _scan_c(src: str) -> list[tuple]:
+    i = 0
+    n = len(src)
+    out: list[tuple] = []
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            out.append(("nl", c, i, i + 1))
+            i += 1
+            continue
+        if c in " \t\r\v\f":
+            j = i + 1
+            while j < n and src[j] in " \t\r\v\f":
+                j += 1
+            out.append(("ws", src[i:j], i, j))
+            i = j
+            continue
+        if c == "#" and (i == 0 or src[i - 1] == "\n"):
+            j = src.find("\n", i)
+            if j < 0:
+                j = n
+            out.append(("pp", src[i:j], i, j))
+            i = j
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            j = src.find("\n", i)
+            if j < 0:
+                j = n
+            out.append(("ws", src[i:j], i, j))
+            i = j
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            j = src.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(("ws", src[i:j], i, j))
+            i = j
+            continue
+        if c in "\"'":
+            quote = c
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            out.append(("str", src[i:j], i, j))
+            i = j
+            continue
+        if c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            out.append(("id", src[i:j], i, j))
+            i = j
+            continue
+        if c.isdigit() or (c == "." and i + 1 < n and src[i + 1].isdigit()):
+            j = i + 1
+            while j < n:
+                ch = src[j]
+                if ch in "0123456789.xXabcdefABCDEF_uUlLpP":
+                    j += 1
+                    continue
+                if ch in "+-" and src[j - 1] in "eEpP":
+                    j += 1
+                    continue
+                break
+            out.append(("num", src[i:j], i, j))
+            i = j
+            continue
+        out.append(("op", c, i, i + 1))
+        i += 1
+    return out
+
+
+def _typedef_names(items: list[tuple[str, str]]) -> list[str]:
+    names: list[str] = []
+    star: list[str] = []
+    depth_b = depth_p = depth_k = 0
+    skip_tag = False
+    prev: tuple[str, str] | None = None
+    for kind, text in items:
+        if kind == "op":
+            if text == "{":
+                depth_b += 1
+            elif text == "}":
+                depth_b = max(0, depth_b - 1)
+            elif text == "(":
+                depth_p += 1
+            elif text == ")":
+                depth_p = max(0, depth_p - 1)
+            elif text == "[":
+                depth_k += 1
+            elif text == "]":
+                depth_k = max(0, depth_k - 1)
+            if text in ("struct", "union", "enum"):
+                skip_tag = True
+            prev = ("op", text)
+            continue
+        if text in ("struct", "union", "enum"):
+            skip_tag = True
+            prev = ("id", text)
+            continue
+        if skip_tag and depth_b == 0 and depth_p == 0:
+            skip_tag = False
+            prev = ("id", text)
+            continue
+        if text not in _KW_DECL:
+            if depth_b == 0 and depth_p == 0 and depth_k == 0:
+                names.append(text)
+            elif depth_b == 0 and depth_p == 1 and depth_k == 0 and prev == ("op", "*"):
+                star.append(text)
+        prev = ("id", text)
+    if star:
+        return [star[-1]]
+    return names
+
+
+def _insert_implicit_int(src: str) -> str:
+    """Give K&R implicit-int file-scope declarations a type pycparser will accept.
+
+    `_,x; p(n){` is not a declaration start, so the parser rejects it. Inserting
+    `int` only runs after a parse failure, and only in front of a bare identifier
+    that begins an external declaration.
+    """
+    toks = _scan_c(src)
+    n = len(toks)
+    typedefs: set[str] = set()
+    brace: list[str] = []
+    paren = 0
+    brack = 0
+    at = True
+    pending = False
+    prev = ""
+    inserts: list[int] = []
+
+    def next_sig(j: int) -> int:
+        while j < n and toks[j][0] in ("ws", "nl", "pp"):
+            j += 1
+        return j
+
+    i = 0
+    while i < n:
+        kind, text, start, end = toks[i]
+        if kind in ("ws", "nl", "pp", "str", "num"):
+            i += 1
+            continue
+        if kind == "op":
+            if text == "{":
+                if pending and paren == 0 and brack == 0:
+                    brace.append("agg")
+                elif not brace and paren == 0 and brack == 0 and prev in (")", ";"):
+                    brace.append("fn")
+                else:
+                    brace.append("blk")
+                pending = False
+                at = False
+            elif text == "}":
+                kindb = brace.pop() if brace else "blk"
+                if not brace and paren == 0 and brack == 0 and kindb == "fn":
+                    at = True
+            elif text == "(":
+                paren += 1
+                pending = False
+                at = False
+            elif text == ")":
+                paren = max(0, paren - 1)
+            elif text == "[":
+                brack += 1
+                pending = False
+            elif text == "]":
+                brack = max(0, brack - 1)
+            elif text == ";" and not brace and paren == 0 and brack == 0:
+                at = True
+                pending = False
+            elif pending and text not in ("*",):
+                pending = False
+            prev = text
+            i += 1
+            continue
+        # identifier
+        if at and not brace and paren == 0 and brack == 0:
+            if text == "typedef":
+                j = i + 1
+                depth_b = depth_p = depth_k = 0
+                body: list[tuple[str, str]] = []
+                while j < n:
+                    k, t, _s, _e = toks[j]
+                    if k == "op" and t == ";" and depth_b == 0 and depth_p == 0 and depth_k == 0:
+                        break
+                    if k == "op":
+                        if t == "{":
+                            depth_b += 1
+                        elif t == "}":
+                            depth_b = max(0, depth_b - 1)
+                        elif t == "(":
+                            depth_p += 1
+                        elif t == ")":
+                            depth_p = max(0, depth_p - 1)
+                        elif t == "[":
+                            depth_k += 1
+                        elif t == "]":
+                            depth_k = max(0, depth_k - 1)
+                        body.append(("op", t))
+                    elif k == "id":
+                        body.append(("id", t))
+                    j += 1
+                typedefs.update(_typedef_names(body))
+                i = j + 1
+                at = True
+                pending = False
+                prev = ";"
+                continue
+            if text in ("struct", "union", "enum"):
+                pending = True
+                at = False
+                prev = text
+                i += 1
+                continue
+            if text in _KW_DECL or text in typedefs:
+                at = False
+                prev = text
+                i += 1
+                continue
+            nxt = next_sig(i + 1)
+            if nxt < n and toks[nxt][0] == "op" and toks[nxt][1] in (",", ";", "("):
+                inserts.append(start)
+            at = False
+            prev = text
+            i += 1
+            continue
+        if text in ("struct", "union", "enum") and paren == 0:
+            pending = True
+        elif pending:
+            pending = True  # tag name; `{` still closes the aggregate
+        prev = text
+        i += 1
+    if not inserts:
+        return src
+    out = src
+    for pos in reversed(inserts):
+        out = out[:pos] + "int " + out[pos:]
+    return out
+
+
 def compile_c(
     source: str,
     filename: str = "<input>",
@@ -4757,6 +5325,7 @@ def compile_c(
     undefs: list[str] | None = None,
     trap: bool = False,
     asan: bool = True,
+    float_eval: str = "float",
 ) -> Compiled:
     pp = PP(mlong=mlong, includes=list(include_dirs or []))
     for d in defines or []:
@@ -4770,8 +5339,15 @@ def compile_c(
     try:
         tree = c_parser.CParser().parse(pre, filename)
     except c_parser.ParseError as e:
-        raise CError(f"{filename}: error: {e}") from e
-    comp = Compiler(mlong=mlong, trap=trap, asan=asan)
+        fixed = _insert_implicit_int(pre)
+        if fixed == pre:
+            raise CError(f"{filename}: error: {e}") from e
+        try:
+            tree = c_parser.CParser().parse(fixed, filename)
+        except c_parser.ParseError:
+            raise CError(f"{filename}: error: {e}") from e
+        pre = fixed
+    comp = Compiler(mlong=mlong, trap=trap, asan=asan, float_eval=float_eval)
     comp.file = filename
     try:
         mod = comp.build(tree)

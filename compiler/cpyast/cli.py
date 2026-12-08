@@ -30,6 +30,7 @@ def _cli(argv: list[str]) -> int:
     trap = False
     asan = True
     mlong = 64
+    float_eval = "float"
     program_args: list[str] = []
     i = 0
     while i < len(argv):
@@ -47,6 +48,11 @@ def _cli(argv: list[str]) -> int:
             asan = True
         elif a.startswith("-mlong="):
             mlong = 32 if a.split("=", 1)[1] == "32" else 64
+        elif a.startswith("--float-eval="):
+            float_eval = a.split("=", 1)[1]
+            if float_eval not in ("float", "double"):
+                sys.stderr.write("cpyast: --float-eval=float or --float-eval=double\n")
+                return 2
         elif a == "-o":
             i += 1
             out = argv[i]
@@ -74,6 +80,7 @@ def _cli(argv: list[str]) -> int:
     if not files:
         sys.stderr.write(
             "usage: python3 cpyast.py [--run] [--trap] [--no-asan] [-mlong=32|64]\n"
+            "                         [--float-eval=float|double]\n"
             "                         [-D NAME[=V]] [-U NAME] [-I DIR] file.c [-o out.py] [-- args]\n"
         )
         return 2
@@ -96,6 +103,7 @@ def _cli(argv: list[str]) -> int:
             undefs=undefs,
             trap=trap,
             asan=asan,
+            float_eval=float_eval,
         )
     except CError as e:
         sys.stderr.write(str(e) + "\n")
@@ -242,8 +250,13 @@ def _json_main() -> int:
     trap = bool(req.get("trap"))
     asan = not bool(req.get("noAsan"))
     defines = list(req.get("defines") or [])
+    float_eval = str(req.get("floatEval") or "float")
+    if float_eval not in ("float", "double"):
+        float_eval = "float"
     try:
-        compiled = compile_c(source, filename, mlong=mlong, defines=defines, trap=trap, asan=asan)
+        compiled = compile_c(
+            source, filename, mlong=mlong, defines=defines, trap=trap, asan=asan, float_eval=float_eval
+        )
     except CError as e:
         sys.stdout.write(
             json.dumps(

@@ -147,6 +147,23 @@ int islower(int c);
 int tolower(int c);
 int toupper(int c);
 """,
+        "math.h": """
+double sqrt(double x);
+double sin(double x);
+double cos(double x);
+double tan(double x);
+double atan(double x);
+double atan2(double y, double x);
+double exp(double x);
+double log(double x);
+double pow(double x, double y);
+double floor(double x);
+double ceil(double x);
+double fabs(double x);
+double fmod(double x, double y);
+int isnan(double x);
+int isinf(double x);
+""",
         "assert.h": """
 void __cpyast_assert_fail(const char *file, int line, const char *expr);
 #define assert(e) ((e) ? (void)0 : __cpyast_assert_fail(__FILE__, __LINE__, #e))

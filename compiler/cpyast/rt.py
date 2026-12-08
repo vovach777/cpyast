@@ -8,6 +8,7 @@ the ring 2**150; the nominal width is applied at observation points.
 
 from __future__ import annotations
 
+import math
 import struct
 import sys
 from functools import cmp_to_key
@@ -26,6 +27,8 @@ FMTSZ = {
     "q": 8,
     "Q": 8,
     "P": 8,
+    "f": 4,
+    "d": 8,
 }
 
 # Canonical names used by the compiler. Access is little-endian via struct,
@@ -42,6 +45,8 @@ _STRUCT = {
     "I": "<I",
     "q": "<q",
     "Q": "<Q",
+    "f": "<f",
+    "d": "<d",
 }
 
 
@@ -115,7 +120,10 @@ class ElemView:
             raise ValueError("released memoryview")
         if i < 0 or i >= self.n:
             raise IndexError(i)
-        struct.pack_into(self.code, self.buf.raw, self.bo + i * self.es, int(v))
+        if self.code in ("<f", "<d"):
+            struct.pack_into(self.code, self.buf.raw, self.bo + i * self.es, float(v))
+        else:
+            struct.pack_into(self.code, self.buf.raw, self.bo + i * self.es, int(v))
 
 
 class Ptr:
@@ -197,7 +205,10 @@ class Ptr:
         rt = RT.current
         if rt is not None and rt.asan and idx < 0:
             rt.fail("out-of-bounds write before the block")
-        self.b[idx] = int(v)  # type: ignore[index]
+        if self.fmt in ("f", "d"):
+            self.b[idx] = v  # type: ignore[index]
+        else:
+            self.b[idx] = int(v)  # type: ignore[index]
 
 
 class FileObj:
@@ -598,10 +609,16 @@ class RT:
         if isinstance(p, memoryview):
             if self.asan and i < 0:
                 self.fail("out-of-bounds write before the block")
-            p[i] = int(v)
+            if p.format in ("f", "d"):
+                p[i] = v
+            else:
+                p[i] = int(v)
             return v
         if isinstance(p, Ptr):
-            p[i] = v if p.fmt == "P" else int(v)
+            if p.fmt in ("f", "d", "P"):
+                p[i] = v
+            else:
+                p[i] = int(v)
             return v
         if p == 0 or p is None:
             self.fail("null pointer dereference")
@@ -626,7 +643,10 @@ class RT:
             buf.ptrs[0] = v
             return p
         mv = self._make(buf, 0, fmt, False)
-        mv[0] = int(v)  # type: ignore[index]
+        if fmt in ("f", "d"):
+            mv[0] = v  # type: ignore[index]
+        else:
+            mv[0] = int(v)  # type: ignore[index]
         return mv
 
     def arr(self, n: int, fmt: str) -> object:
@@ -1038,6 +1058,62 @@ class RT:
             i += 1
         return sign * v
 
+    def fdiv(self, a: object, b: object) -> float:
+        """C floating division. Python raises on 1.0/0.0; C yields inf or nan."""
+        try:
+            return a / b  # type: ignore[operator]
+        except ZeroDivisionError:
+            fa = float(a)  # type: ignore[arg-type]
+            fb = float(b)  # type: ignore[arg-type]
+            if fa != fa or fb != fb or fa == 0.0:
+                return math.nan
+            return math.copysign(math.inf, fa * math.copysign(1.0, fb))
+
+    def m_sqrt(self, x: object) -> float:
+        return math.sqrt(float(x))  # type: ignore[arg-type]
+
+    def m_sin(self, x: object) -> float:
+        return math.sin(float(x))  # type: ignore[arg-type]
+
+    def m_cos(self, x: object) -> float:
+        return math.cos(float(x))  # type: ignore[arg-type]
+
+    def m_tan(self, x: object) -> float:
+        return math.tan(float(x))  # type: ignore[arg-type]
+
+    def m_atan(self, x: object) -> float:
+        return math.atan(float(x))  # type: ignore[arg-type]
+
+    def m_atan2(self, y: object, x: object) -> float:
+        return math.atan2(float(y), float(x))  # type: ignore[arg-type]
+
+    def m_exp(self, x: object) -> float:
+        return math.exp(float(x))  # type: ignore[arg-type]
+
+    def m_log(self, x: object) -> float:
+        return math.log(float(x))  # type: ignore[arg-type]
+
+    def m_pow(self, x: object, y: object) -> float:
+        return math.pow(float(x), float(y))  # type: ignore[arg-type]
+
+    def m_floor(self, x: object) -> float:
+        return float(math.floor(float(x)))  # type: ignore[arg-type]
+
+    def m_ceil(self, x: object) -> float:
+        return float(math.ceil(float(x)))  # type: ignore[arg-type]
+
+    def m_fabs(self, x: object) -> float:
+        return math.fabs(float(x))  # type: ignore[arg-type]
+
+    def m_fmod(self, x: object, y: object) -> float:
+        return math.fmod(float(x), float(y))  # type: ignore[arg-type]
+
+    def m_isnan(self, x: object) -> int:
+        return 1 if math.isnan(float(x)) else 0  # type: ignore[arg-type]
+
+    def m_isinf(self, x: object) -> int:
+        return 1 if math.isinf(float(x)) else 0  # type: ignore[arg-type]
+
     # --- stdio -------------------------------------------------------------
 
     def _read_fmt(self, fmt: object) -> bytes:
@@ -1158,8 +1234,54 @@ class RT:
             else:
                 body = ("0x%x" % int(arg)).encode()  # type: ignore[arg-type]
             return self._pad_raw(body, flags, width)
+        if spec in "feEgGaA":
+            return self._conv_float(spec, flags, width, prec, arg)
         self.fail(f"unsupported format %{spec}")
         return b""
+
+    def _conv_float(self, spec: str, flags: set, width: int, prec: int, arg: object) -> bytes:
+        x = float(arg)  # type: ignore[arg-type]
+        if prec < 0:
+            prec = 6
+        upper = spec in "FEGA"
+        if x != x:
+            body = "NAN" if upper else "nan"
+            neg = False
+        elif math.isinf(x):
+            body = "INF" if upper else "inf"
+            neg = x < 0
+        else:
+            neg = x < 0 or (x == 0.0 and math.copysign(1.0, x) < 0)
+            ax = -x if neg else x
+            if spec in "fF":
+                body = format(ax, f".{prec}f")
+            elif spec in "eE":
+                body = format(ax, f".{prec}e")
+            elif spec in "gG":
+                if prec == 0:
+                    prec = 1
+                body = format(ax, f".{prec}g")
+            else:
+                body = self._hex_float(ax, prec)
+            if upper:
+                body = body.upper()
+        if neg:
+            body = "-" + body
+        return self._pad_num(body, flags, width, signed=True)
+
+    def _hex_float(self, x: float, prec: int) -> str:
+        h = float(x).hex()
+        if prec < 0 or x == 0.0:
+            return h
+        mant, exp = h.split("p")
+        prefix, digits = mant.split(".")
+        if len(digits) < prec:
+            digits = digits + "0" * (prec - len(digits))
+        else:
+            digits = digits[:prec]
+        if prec == 0:
+            return prefix + "p" + exp
+        return prefix + "." + digits + "p" + exp
 
     def _pad_num(self, body: str, flags: set, width: int, signed: bool) -> bytes:
         sign = ""

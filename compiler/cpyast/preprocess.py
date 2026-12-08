@@ -26,6 +26,9 @@ class PreprocessError(Exception):
 _TOKEN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*"
     r"|0[xX][0-9A-Fa-f]+(?:[uUlL]+)?"
+    r"|\d+\.\d*(?:[eE][+\-]?\d+)?[fFlL]?"
+    r"|\.\d+(?:[eE][+\-]?\d+)?[fFlL]?"
+    r"|\d+[eE][+\-]?\d+[fFlL]?"
     r"|\d+[uUlL]*"
     r"|'(?:\\.|[^\\'\n])*'"
     r"|L?\"(?:\\.|[^\\\"\n])*\""
