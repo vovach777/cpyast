@@ -1070,49 +1070,205 @@ class RT:
             return math.copysign(math.inf, fa * math.copysign(1.0, fb))
 
     def m_sqrt(self, x: object) -> float:
-        return math.sqrt(float(x))  # type: ignore[arg-type]
+        return self._libm1(math.sqrt, x, "sqrt")
 
     def m_sin(self, x: object) -> float:
-        return math.sin(float(x))  # type: ignore[arg-type]
+        return self._libm1(math.sin, x, "sin")
 
     def m_cos(self, x: object) -> float:
-        return math.cos(float(x))  # type: ignore[arg-type]
+        return self._libm1(math.cos, x, "cos")
 
     def m_tan(self, x: object) -> float:
-        return math.tan(float(x))  # type: ignore[arg-type]
+        return self._libm1(math.tan, x, "tan")
 
     def m_atan(self, x: object) -> float:
-        return math.atan(float(x))  # type: ignore[arg-type]
+        return self._libm1(math.atan, x, "atan")
 
     def m_atan2(self, y: object, x: object) -> float:
-        return math.atan2(float(y), float(x))  # type: ignore[arg-type]
+        return self._libm2(math.atan2, y, x, "atan2")
 
     def m_exp(self, x: object) -> float:
-        return math.exp(float(x))  # type: ignore[arg-type]
+        return self._libm1(math.exp, x, "exp")
 
     def m_log(self, x: object) -> float:
-        return math.log(float(x))  # type: ignore[arg-type]
+        return self._libm1(math.log, x, "log")
 
     def m_pow(self, x: object, y: object) -> float:
-        return math.pow(float(x), float(y))  # type: ignore[arg-type]
+        return self._libm2(math.pow, x, y, "pow")
 
     def m_floor(self, x: object) -> float:
-        return float(math.floor(float(x)))  # type: ignore[arg-type]
+        xf = float(x)  # type: ignore[arg-type]
+        if xf != xf or math.isinf(xf):
+            return xf
+        return float(math.floor(xf))
 
     def m_ceil(self, x: object) -> float:
-        return float(math.ceil(float(x)))  # type: ignore[arg-type]
+        xf = float(x)  # type: ignore[arg-type]
+        if xf != xf or math.isinf(xf):
+            return xf
+        return float(math.ceil(xf))
 
     def m_fabs(self, x: object) -> float:
         return math.fabs(float(x))  # type: ignore[arg-type]
 
     def m_fmod(self, x: object, y: object) -> float:
-        return math.fmod(float(x), float(y))  # type: ignore[arg-type]
+        return self._libm2(math.fmod, x, y, "fmod")
+
+    def m_asin(self, x: object) -> float:
+        return self._libm1(math.asin, x, "asin")
+
+    def m_acos(self, x: object) -> float:
+        return self._libm1(math.acos, x, "acos")
+
+    def m_sinh(self, x: object) -> float:
+        return self._libm1(math.sinh, x, "sinh")
+
+    def m_cosh(self, x: object) -> float:
+        return self._libm1(math.cosh, x, "cosh")
+
+    def m_tanh(self, x: object) -> float:
+        return self._libm1(math.tanh, x, "tanh")
+
+    def m_log10(self, x: object) -> float:
+        return self._libm1(math.log10, x, "log10")
+
+    def m_log2(self, x: object) -> float:
+        return self._libm1(math.log2, x, "log2")
+
+    def m_exp2(self, x: object) -> float:
+        fn = getattr(math, "exp2", None)
+        if fn is not None:
+            return self._libm1(fn, x, "exp2")
+        return self._libm2(math.pow, 2.0, x, "exp2")
+
+    def m_cbrt(self, x: object) -> float:
+        xf = float(x)  # type: ignore[arg-type]
+        if xf != xf or math.isinf(xf) or xf == 0.0:
+            return xf
+        ax = abs(xf)
+        # 27 is a perfect cube. libm cbrt is often 1 ulp off; gcc folds the
+        # constant to the exact double, which is what the suite prints.
+        if ax < 2.0**53 and ax == math.floor(ax):
+            n = int(ax)
+            r = int(round(n ** (1.0 / 3.0))) if n else 0
+            while r > 0 and r * r * r > n:
+                r -= 1
+            while (r + 1) * (r + 1) * (r + 1) <= n:
+                r += 1
+            if r * r * r == n:
+                return math.copysign(float(r), xf)
+        fn = getattr(math, "cbrt", None)
+        if fn is not None:
+            return fn(xf)
+        return math.copysign(math.pow(ax, 1.0 / 3.0), xf)
+
+    def m_hypot(self, x: object, y: object) -> float:
+        return self._libm2(math.hypot, x, y, "hypot")
+
+    def m_round(self, x: object) -> float:
+        """C round: half away from zero, not Python's banker's round."""
+        xf = float(x)  # type: ignore[arg-type]
+        if xf != xf or math.isinf(xf) or abs(xf) >= 2.0**52:
+            return xf
+        if xf >= 0.0:
+            return float(math.floor(xf + 0.5))
+        return float(math.ceil(xf - 0.5))
+
+    def m_trunc(self, x: object) -> float:
+        xf = float(x)  # type: ignore[arg-type]
+        if xf != xf or math.isinf(xf) or abs(xf) >= 2.0**52:
+            return xf
+        return float(math.trunc(xf))
+
+    def m_modf(self, x: object, ip: object) -> float:
+        xf = float(x)  # type: ignore[arg-type]
+        if xf != xf:
+            self.wr(ip, 0, xf)
+            return xf
+        if math.isinf(xf):
+            self.wr(ip, 0, xf)
+            return math.copysign(0.0, xf)
+        frac, integ = math.modf(xf)
+        self.wr(ip, 0, integ)
+        return frac
+
+    def m_frexp(self, x: object, exp: object) -> float:
+        xf = float(x)  # type: ignore[arg-type]
+        if xf != xf or math.isinf(xf) or xf == 0.0:
+            self.wr(exp, 0, 0)
+            return xf
+        mant, e = math.frexp(xf)
+        self.wr(exp, 0, int(e))
+        return mant
+
+    def m_ldexp(self, x: object, exp: object) -> float:
+        xf = float(x)  # type: ignore[arg-type]
+        try:
+            return math.ldexp(xf, int(exp))  # type: ignore[arg-type]
+        except OverflowError:
+            return math.copysign(math.inf, xf)
+        except ValueError:
+            return math.nan
+
+    def m_fmin(self, x: object, y: object) -> float:
+        return self._fminmax(x, y, False)
+
+    def m_fmax(self, x: object, y: object) -> float:
+        return self._fminmax(x, y, True)
 
     def m_isnan(self, x: object) -> int:
         return 1 if math.isnan(float(x)) else 0  # type: ignore[arg-type]
 
     def m_isinf(self, x: object) -> int:
         return 1 if math.isinf(float(x)) else 0  # type: ignore[arg-type]
+
+    def _libm1(self, fn: object, x: object, kind: str) -> float:
+        xf = float(x)  # type: ignore[arg-type]
+        try:
+            return fn(xf)  # type: ignore[operator]
+        except OverflowError:
+            if kind == "sinh":
+                return math.copysign(math.inf, xf)
+            return math.inf
+        except (ValueError, ZeroDivisionError):
+            if kind in ("log", "log10", "log2") and xf == 0.0:
+                return -math.inf
+            return math.nan
+
+    def _libm2(self, fn: object, a: object, b: object, kind: str) -> float:
+        af = float(a)  # type: ignore[arg-type]
+        bf = float(b)  # type: ignore[arg-type]
+        try:
+            return fn(af, bf)  # type: ignore[operator]
+        except OverflowError:
+            if kind == "pow" and af < 0.0 and self._odd_int(bf):
+                return -math.inf
+            return math.inf
+        except (ValueError, ZeroDivisionError):
+            if kind == "pow" and af == 0.0 and bf < 0.0 and bf == bf and not math.isinf(bf):
+                if math.copysign(1.0, af) < 0.0 and self._odd_int(bf):
+                    return -math.inf
+                return math.inf
+            return math.nan
+
+    def _odd_int(self, y: float) -> bool:
+        if y != y or math.isinf(y) or y != math.trunc(y):
+            return False
+        if abs(y) >= 2.0**53:
+            return False
+        return int(abs(y)) & 1 == 1
+
+    def _fminmax(self, x: object, y: object, want_max: bool) -> float:
+        a = float(x)  # type: ignore[arg-type]
+        b = float(y)  # type: ignore[arg-type]
+        if a != a:
+            return b
+        if b != b:
+            return a
+        if want_max:
+            return a if a > b else b
+        return a if a < b else b
+
 
     # --- stdio -------------------------------------------------------------
 
@@ -1241,8 +1397,6 @@ class RT:
 
     def _conv_float(self, spec: str, flags: set, width: int, prec: int, arg: object) -> bytes:
         x = float(arg)  # type: ignore[arg-type]
-        if prec < 0:
-            prec = 6
         upper = spec in "FEGA"
         if x != x:
             body = "NAN" if upper else "nan"
@@ -1253,35 +1407,87 @@ class RT:
         else:
             neg = x < 0 or (x == 0.0 and math.copysign(1.0, x) < 0)
             ax = -x if neg else x
-            if spec in "fF":
-                body = format(ax, f".{prec}f")
-            elif spec in "eE":
-                body = format(ax, f".{prec}e")
-            elif spec in "gG":
-                if prec == 0:
-                    prec = 1
-                body = format(ax, f".{prec}g")
+            if spec in "aA":
+                # Default %a is the shortest exact hex, not 6 digits.
+                body = self._hex_float(ax, prec, "#" in flags)
             else:
-                body = self._hex_float(ax, prec)
+                if prec < 0:
+                    prec = 6
+                alt = "#" if "#" in flags else ""
+                if spec in "fF":
+                    body = format(ax, f"{alt}.{prec}f")
+                elif spec in "eE":
+                    body = format(ax, f"{alt}.{prec}e")
+                else:
+                    gp = 1 if prec == 0 else prec
+                    body = format(ax, f"{alt}.{gp}g")
             if upper:
                 body = body.upper()
         if neg:
             body = "-" + body
         return self._pad_num(body, flags, width, signed=True)
 
-    def _hex_float(self, x: float, prec: int) -> str:
-        h = float(x).hex()
-        if prec < 0 or x == 0.0:
-            return h
-        mant, exp = h.split("p")
-        prefix, digits = mant.split(".")
-        if len(digits) < prec:
-            digits = digits + "0" * (prec - len(digits))
+    def _hex_float(self, x: float, prec: int, alt: bool) -> str:
+        """glibc %a. prec < 0 is the default (shortest exact, no trailing zeros).
+
+        A given precision is hex digits after the point, rounded half away from
+        zero. A carry may leave the leading digit as 2; it is not renormalized.
+        """
+        bits = struct.unpack("<Q", struct.pack("<d", float(x)))[0]
+        bexp = (bits >> 52) & 0x7FF
+        mant = bits & ((1 << 52) - 1)
+        if bexp == 0 and mant == 0:
+            exp = 0
+            lead = 0
+            raw = ""
+        elif bexp == 0:
+            exp = -1022
+            lead = 0
+            raw = f"{mant:013x}"
         else:
-            digits = digits[:prec]
+            exp = bexp - 1023
+            lead = 1
+            raw = f"{mant:013x}"
+        if prec < 0:
+            frac = raw.rstrip("0")
+            if not frac:
+                return f"0x{lead:x}.p{exp:+d}" if alt else f"0x{lead:x}p{exp:+d}"
+            return f"0x{lead:x}.{frac}p{exp:+d}"
         if prec == 0:
-            return prefix + "p" + exp
-        return prefix + "." + digits + "p" + exp
+            round_up = self._hex_round_up(raw, 0, lead, "")
+            frac = ""
+        elif len(raw) <= prec:
+            round_up = False
+            frac = raw + "0" * (prec - len(raw))
+        else:
+            frac = raw[:prec]
+            round_up = self._hex_round_up(raw, prec, lead, frac)
+        if round_up:
+            if prec == 0:
+                lead += 1
+            else:
+                n = int(frac, 16) + 1
+                if n >= (1 << (4 * prec)):
+                    lead += 1
+                    frac = "0" * prec
+                else:
+                    frac = f"{n:0{prec}x}"
+        if prec == 0:
+            return f"0x{lead:x}.p{exp:+d}" if alt else f"0x{lead:x}p{exp:+d}"
+        return f"0x{lead:x}.{frac}p{exp:+d}"
+
+    def _hex_round_up(self, raw: str, prec: int, lead: int, frac: str) -> bool:
+        """Round half to even on the kept hex digit. More than half always goes up."""
+        if prec >= len(raw):
+            return False
+        digit = raw[prec]
+        if digit < "8":
+            return False
+        if digit > "8" or any(c != "0" for c in raw[prec + 1 :]):
+            return True
+        if prec == 0:
+            return (lead & 1) == 1
+        return int(frac[-1], 16) & 1 == 1
 
     def _pad_num(self, body: str, flags: set, width: int, signed: bool) -> bytes:
         sign = ""

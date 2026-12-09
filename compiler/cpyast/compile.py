@@ -219,15 +219,32 @@ BUILTIN_FUNCS = {
     "sin": "m_sin",
     "cos": "m_cos",
     "tan": "m_tan",
+    "asin": "m_asin",
+    "acos": "m_acos",
     "atan": "m_atan",
     "atan2": "m_atan2",
+    "sinh": "m_sinh",
+    "cosh": "m_cosh",
+    "tanh": "m_tanh",
     "exp": "m_exp",
+    "exp2": "m_exp2",
     "log": "m_log",
+    "log10": "m_log10",
+    "log2": "m_log2",
     "pow": "m_pow",
+    "cbrt": "m_cbrt",
+    "hypot": "m_hypot",
     "floor": "m_floor",
     "ceil": "m_ceil",
     "fabs": "m_fabs",
     "fmod": "m_fmod",
+    "round": "m_round",
+    "trunc": "m_trunc",
+    "modf": "m_modf",
+    "frexp": "m_frexp",
+    "ldexp": "m_ldexp",
+    "fmin": "m_fmin",
+    "fmax": "m_fmax",
     "isnan": "m_isnan",
     "isinf": "m_isinf",
 }
@@ -2909,10 +2926,19 @@ class Compiler:
             base, _ = arg(0)
             compar, _ = arg(3)
             return self.rt("qsort", [base, narg(1, self.SIZE), narg(2, self.SIZE), compar]), self.VOID
-        if meth in ("m_sqrt", "m_sin", "m_cos", "m_tan", "m_atan", "m_exp", "m_log", "m_fabs", "m_floor", "m_ceil"):
+        if meth in (
+            "m_sqrt", "m_sin", "m_cos", "m_tan", "m_atan", "m_exp", "m_log",
+            "m_fabs", "m_floor", "m_ceil", "m_asin", "m_acos", "m_sinh",
+            "m_cosh", "m_tanh", "m_log10", "m_log2", "m_exp2", "m_cbrt",
+            "m_round", "m_trunc",
+        ):
             return self.rt(meth, [narg(0, self.DOUBLE)]), self.DOUBLE
-        if meth in ("m_atan2", "m_pow", "m_fmod"):
+        if meth in ("m_atan2", "m_pow", "m_fmod", "m_hypot", "m_fmin", "m_fmax"):
             return self.rt(meth, [narg(0, self.DOUBLE), narg(1, self.DOUBLE)]), self.DOUBLE
+        if meth == "m_ldexp":
+            return self.rt(meth, [narg(0, self.DOUBLE), narg(1, self.INT)]), self.DOUBLE
+        if meth in ("m_modf", "m_frexp"):
+            return self.rt(meth, [narg(0, self.DOUBLE), arg(1)[0]]), self.DOUBLE
         if meth in ("m_isnan", "m_isinf"):
             return self.rt(meth, [narg(0, self.DOUBLE)]), self.INT
         self.err(f"builtin {meth} is not wired", node)

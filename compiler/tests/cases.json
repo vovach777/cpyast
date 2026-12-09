@@ -953,6 +953,66 @@
   "expect_rc": 0
  },
  {
+  "name": "float_h_promo",
+  "src": "c/float_h_promo.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/float_h_promo.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "float_h_fcmp",
+  "src": "c/float_h_fcmp.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/float_h_fcmp.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "float_h_fstruct",
+  "src": "c/float_h_fstruct.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/float_h_fstruct.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "float_h_fprint",
+  "src": "c/float_h_fprint.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/float_h_fprint.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "float_h_fdomain",
+  "src": "c/float_h_fdomain.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/float_h_fdomain.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "float_h_flib",
+  "src": "c/float_h_flib.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/float_h_flib.out",
+  "expect_rc": 0
+ },
+ {
   "name": "palic89_typed_enc_noise_63x65",
   "src": "c/palic89_typed_enc_noise_63x65.c",
   "args": [],
