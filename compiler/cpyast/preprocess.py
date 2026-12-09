@@ -23,8 +23,12 @@ class PreprocessError(Exception):
         self.message = message
 
 
+class _NeedMore(Exception):
+    """A function-like macro still needs tokens from the next line."""
+
+
 _TOKEN = re.compile(
-    r"[A-Za-z_][A-Za-z0-9_]*"
+    r"(?:[A-Za-z_$]|[^\x00-\x7F])(?:[A-Za-z0-9_$]|[^\x00-\x7F])*"
     r"|0[xX][0-9A-Fa-f]+(?:[uUlL]+)?"
     r"|\d+\.\d*(?:[eE][+\-]?\d+)?[fFlL]?"
     r"|\.\d+(?:[eE][+\-]?\d+)?[fFlL]?"
@@ -45,7 +49,10 @@ def _lex(s: str) -> list[str]:
 
 
 def _is_id(tok: str) -> bool:
-    return bool(tok) and (tok[0].isalpha() or tok[0] == "_")
+    if not tok:
+        return False
+    c = tok[0]
+    return c.isalpha() or c == "_" or c == "$" or ord(c) > 127
 
 
 def _is_ws(tok: str) -> bool:
@@ -79,6 +86,8 @@ class PP:
         self._add_obj("__DATE__", '"' + self.date + '"')
         self._add_obj("__TIME__", '"' + self.time + '"')
         self._add_obj("__CPYAST__", "1")
+        for name in ("unix", "__unix__", "linux", "__linux__", "__x86_64__"):
+            self._add_obj(name, "1")
 
     def _add_obj(self, name: str, body: str) -> None:
         self.defs[name] = Macro(name, _lex(body) if body else [], None, False)
@@ -155,40 +164,128 @@ def _directive(line: str) -> str | None:
     return s[1:].strip()
 
 
+def _directive_parts(dire: str) -> tuple[str, str]:
+    i = 0
+    n = len(dire)
+    while i < n and dire[i] in " \t":
+        i += 1
+    j = i
+    while j < n and (dire[j].isalnum() or dire[j] == "_"):
+        j += 1
+    return dire[i:j], dire[j:].strip()
+
+
+def _is_directive_raw(line: str) -> bool:
+    return line.lstrip(" \t").startswith("#")
+
+
+def _unclosed_comment(line: str) -> bool:
+    i = 0
+    n = len(line)
+    open_c = False
+    while i < n:
+        if not open_c and line[i] in "\"'":
+            q = line[i]
+            i += 1
+            while i < n and line[i] != q:
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                i += 1
+            i += 1
+            continue
+        if not open_c and line[i : i + 2] == "/*":
+            open_c = True
+            i += 2
+            continue
+        if open_c and line[i : i + 2] == "*/":
+            open_c = False
+            i += 2
+            continue
+        i += 1
+    return open_c
+
+
 class State:
     def __init__(self, pp: PP, root_file: str):
         self.pp = pp
         self.out: list[str] = []
-        self.cond: list[tuple[bool, bool, bool]] = []
-        # (parent_emitting, this_taken, seen_else)
+        self.cond: list[tuple[bool, bool, bool, bool]] = []
+        # (parent_was_emitting, this_branch_active, some_branch_taken, seen_else)
         self.stack_files: list[tuple[str, int]] = []
         self.root = root_file
         self.include_guard: set[tuple[str, str]] = set()
+        self.keep_lines = True
 
     def emitting(self) -> bool:
-        return all(taken for _, taken, _ in self.cond) if self.cond else True
+        return all(active for _, active, _, _ in self.cond) if self.cond else True
 
     def emit_line(self, text: str, file: str, line: int) -> None:
-        esc = file.replace("\\", "\\\\").replace('"', '\\"')
-        self.out.append(f'#line {line} "{esc}"')
+        if self.keep_lines:
+            esc = file.replace("\\", "\\\\").replace('"', '\\"')
+            self.out.append(f'#line {line} "{esc}"')
         self.out.append(text)
 
     def error(self, msg: str, file: str, line: int) -> None:
         raise PreprocessError(msg, file, line)
 
 
-def preprocess(src: str, filename: str, pp: PP) -> str:
+def preprocess(src: str, filename: str, pp: PP, keep_lines: bool = True) -> str:
     st = State(pp, filename)
+    st.keep_lines = keep_lines
     _include(st, src, filename, os.path.dirname(os.path.abspath(filename)) or ".")
     return "\n".join(st.out) + "\n"
 
 
 def _include(st: State, src: str, filename: str, search_dir: str) -> None:
-    text = _splice(_strip_comments(src))
-    lines = text.split("\n")
-    # drop a trailing empty from final newline without losing real blanks
-    for lineno, line in enumerate(lines, 1):
+    raw = _splice(src)
+    stripped = _strip_comments(raw)
+    raw_lines = raw.split("\n")
+    lines = stripped.split("\n")
+    if len(raw_lines) != len(lines):
+        raw_lines = lines
+    logical: list[tuple[int, str]] = []
+    i = 0
+    while i < len(lines):
+        if i < len(raw_lines) and _is_directive_raw(raw_lines[i]) and _unclosed_comment(raw_lines[i]):
+            j = i
+            buf_r = raw_lines[i]
+            parts = [lines[i]]
+            while _unclosed_comment(buf_r) and j + 1 < len(raw_lines):
+                j += 1
+                buf_r += "\n" + raw_lines[j]
+                parts.append(lines[j])
+            logical.append((i + 1, " ".join(parts)))
+            i = j + 1
+            continue
+        logical.append((i + 1, lines[i]))
+        i += 1
+    idx = 0
+    while idx < len(logical):
+        lineno, line = logical[idx]
+        if _directive(line) is None:
+            if not st.emitting():
+                idx += 1
+                continue
+            buf = [line]
+            start = lineno
+            while True:
+                try:
+                    expanded = _expand_line(st, "\n".join(buf), filename, start, final=False)
+                    break
+                except _NeedMore:
+                    nxt = idx + 1
+                    if nxt >= len(logical) or _directive(logical[nxt][1]) is not None:
+                        expanded = _expand_line(st, "\n".join(buf), filename, start, final=True)
+                        break
+                    idx = nxt
+                    buf.append(logical[idx][1])
+            if expanded.strip() != "":
+                st.emit_line(expanded, filename, start)
+            idx += 1
+            continue
         _one_line(st, line, filename, lineno, search_dir)
+        idx += 1
 
 
 def _one_line(st: State, line: str, filename: str, lineno: int, search_dir: str) -> None:
@@ -199,51 +296,45 @@ def _one_line(st: State, line: str, filename: str, lineno: int, search_dir: str)
             if expanded.strip() != "":
                 st.emit_line(expanded, filename, lineno)
         return
-    head, _, rest = dire.partition(" ")
-    # also split on tab
+    head, rest = _directive_parts(dire)
     if not head:
         return
-    head = head.split("\t", 1)[0]
-    if " " not in dire and "\t" not in dire:
-        rest = ""
-    else:
-        rest = dire[len(head) :].strip()
     if head == "ifdef":
         name = rest.split()[0] if rest.split() else ""
-        taken = name in st.pp.defs
         parent = st.emitting()
-        st.cond.append((parent, taken if parent else False, False))
+        active = parent and name in st.pp.defs
+        st.cond.append((parent, active, active, False))
         return
     if head == "ifndef":
         name = rest.split()[0] if rest.split() else ""
-        taken = name not in st.pp.defs
         parent = st.emitting()
-        st.cond.append((parent, taken if parent else False, False))
+        active = parent and name not in st.pp.defs
+        st.cond.append((parent, active, active, False))
         return
     if head == "if":
         parent = st.emitting()
-        taken = _if_expr(st, rest, filename, lineno) if parent else False
-        st.cond.append((parent, taken if parent else False, False))
+        active = _if_expr(st, rest, filename, lineno) if parent else False
+        st.cond.append((parent, active, active, False))
         return
     if head == "elif":
         if not st.cond:
             st.error("#elif without #if", filename, lineno)
-        parent, taken, seen = st.cond[-1]
+        parent, active, decided, seen = st.cond[-1]
         if seen:
             st.error("#elif after #else", filename, lineno)
-        if not parent or taken:
-            st.cond[-1] = (parent, False, False)
+        if not parent or decided:
+            st.cond[-1] = (parent, False, decided, False)
         else:
             ok = _if_expr(st, rest, filename, lineno)
-            st.cond[-1] = (parent, ok, False)
+            st.cond[-1] = (parent, ok, ok, False)
         return
     if head == "else":
         if not st.cond:
             st.error("#else without #if", filename, lineno)
-        parent, taken, seen = st.cond[-1]
+        parent, active, decided, seen = st.cond[-1]
         if seen:
             st.error("duplicate #else", filename, lineno)
-        st.cond[-1] = (parent, (parent and not taken), True)
+        st.cond[-1] = (parent, parent and not decided, True, True)
         return
     if head == "endif":
         if not st.cond:
@@ -329,7 +420,7 @@ def _do_include(st: State, rest: str, filename: str, lineno: int, search_dir: st
     elif rest.startswith('"') and rest.endswith('"'):
         kind, name = "quote", rest[1:-1]
     else:
-        expanded = _expand_tokens(st, _lex(rest), filename, lineno, set())
+        expanded = _expand_tokens(st, _lex(rest), filename, lineno)
         text = "".join(expanded).strip()
         if text.startswith("<") and text.endswith(">"):
             kind, name = "sys", text[1:-1].strip()
@@ -361,8 +452,8 @@ def _do_include(st: State, rest: str, filename: str, lineno: int, search_dir: st
     st.error(f"{name}: No such file", filename, lineno)
 
 
-def _expand_line(st: State, line: str, filename: str, lineno: int) -> str:
-    toks = _expand_tokens(st, _lex(line), filename, lineno, set())
+def _expand_line(st: State, line: str, filename: str, lineno: int, final: bool = True) -> str:
+    toks = _expand_tokens(st, _lex(line), filename, lineno, final=final)
     return _join(toks)
 
 
@@ -387,45 +478,79 @@ def _need_space(a: str, b: str) -> bool:
     return False
 
 
-def _expand_tokens(st: State, toks: list[str], filename: str, lineno: int, disabled: set[str]) -> list[str]:
-    out: list[str] = []
+def _protected(mac: Macro) -> set[str]:
+    body = mac.body
+    prot: set[str] = set()
+    for i, t in enumerate(body):
+        if t == "#" and i + 1 < len(body):
+            prot.add(body[i + 1])
+        elif t == "##":
+            if i > 0:
+                prot.add(body[i - 1])
+            if i + 1 < len(body):
+                prot.add(body[i + 1])
+    return prot
+
+
+def _expand_tokens(
+    st: State,
+    toks: list[str],
+    filename: str,
+    lineno: int,
+    final: bool = True,
+    disabled: set[str] | None = None,
+) -> list[str]:
+    paint = disabled or set()
+    hides = [set(paint) for _ in toks]
     i = 0
-    n = len(toks)
-    while i < n:
+    out: list[str] = []
+    while i < len(toks):
         t = toks[i]
-        if t in ("__FILE__",) and t not in disabled:
+        hide = hides[i]
+        if t == "__FILE__" and t not in hide:
             out.append('"' + filename.replace("\\", "\\\\").replace('"', '\\"') + '"')
             i += 1
             continue
-        if t == "__LINE__" and t not in disabled:
+        if t == "__LINE__" and t not in hide:
             out.append(str(lineno))
             i += 1
             continue
-        mac = st.pp.defs.get(t) if _is_id(t) and t not in disabled else None
+        mac = st.pp.defs.get(t) if _is_id(t) and t not in hide else None
         if mac is None:
             out.append(t)
             i += 1
             continue
         if mac.params is None:
-            repl = _expand_tokens(st, mac.body, filename, lineno, disabled | {t})
-            out.extend(repl)
-            i += 1
+            repl = mac.body
+            toks = list(repl) + toks[i + 1 :]
+            hides = [hide | {t} for _ in repl] + hides[i + 1 :]
+            i = 0
             continue
         j = i + 1
-        while j < n and _is_ws(toks[j]):
+        while j < len(toks) and _is_ws(toks[j]):
             j += 1
-        if j >= n or toks[j] != "(":
+        if j >= len(toks):
+            if not final:
+                raise _NeedMore()
             out.append(t)
             i += 1
             continue
-        args, j = _read_args(st, toks, j, filename, lineno)
+        if toks[j] != "(":
+            out.append(t)
+            i += 1
+            continue
+        try:
+            args, j = _read_args(st, toks, j, filename, lineno)
+        except _NeedMore:
+            if final:
+                st.error("unterminated macro call", filename, lineno)
+            raise
         if mac.variadic:
             named = len(mac.params) - 1
             if len(args) < named:
                 st.error(f"macro {t} wants at least {named} arguments", filename, lineno)
             fixed = args[:named]
             va = args[named:]
-            # join variadic with commas
             merged: list[str] = []
             for k, a in enumerate(va):
                 if k:
@@ -442,10 +567,20 @@ def _expand_tokens(st: State, toks: list[str], filename: str, lineno: int, disab
                 )
             if len(mac.params) == 0:
                 args = []
-        subst = _substitute(mac, args)
-        repl = _expand_tokens(st, subst, filename, lineno, disabled | {t})
-        out.extend(repl)
-        i = j
+        prot = _protected(mac)
+        exp_args: list[list[str]] = []
+        for ai, arg in enumerate(args):
+            pname = mac.params[ai] if mac.params and ai < len(mac.params) else ""
+            if pname in prot:
+                exp_args.append(arg)
+            else:
+                exp_args.append(
+                    _expand_tokens(st, arg, filename, lineno, final=True, disabled=hide)
+                )
+        subst = _substitute(mac, exp_args)
+        toks = subst + toks[j:]
+        hides = [hide | {t} for _ in subst] + hides[j:]
+        i = 0
     return out
 
 
@@ -456,7 +591,7 @@ def _read_args(st: State, toks: list[str], i: int, filename: str, lineno: int) -
     cur: list[str] = []
     depth = 1
     if i < len(toks) and toks[i] == ")":
-        return [], i + 1
+        return [[]], i + 1
     while i < len(toks):
         t = toks[i]
         if t == "(":
@@ -474,8 +609,7 @@ def _read_args(st: State, toks: list[str], i: int, filename: str, lineno: int) -
         else:
             cur.append(t)
         i += 1
-    st.error("unterminated macro call", filename, lineno)
-    return args, i
+    raise _NeedMore()
 
 
 def _substitute(mac: Macro, args: list[list[str]]) -> list[str]:
@@ -565,7 +699,7 @@ def _if_expr(st: State, expr: str, filename: str, lineno: int) -> bool:
             continue
         cooked.append(toks[i])
         i += 1
-    expanded = _expand_tokens(st, cooked, filename, lineno, set())
+    expanded = _expand_tokens(st, cooked, filename, lineno)
     # identifiers left → 0
     flat = []
     for t in expanded:
@@ -700,7 +834,7 @@ def _eval_cpp(toks: list[str], filename: str, lineno: int) -> int:
             raise PreprocessError("empty #if expression", filename, lineno)
         if t == "(":
             eat()
-            v = parse_or()
+            v = parse_ternary()
             # ternary can be here too — handled below by wrapping
             if peek() == ")":
                 eat()
@@ -746,7 +880,32 @@ def _cmod(a: int, b: int) -> int:
     return r
 
 
+def _char_const(tok: str) -> int:
+    body = tok[1:-1]
+    if not body:
+        return 0
+    if body[0] != "\\":
+        return ord(body[0])
+    esc = body[1:]
+    named = {"n": 10, "t": 9, "r": 13, "0": 0, "\\": 92, "'": 39, '"': 34, "a": 7, "b": 8, "f": 12, "v": 11}
+    if esc in named:
+        return named[esc]
+    if esc[:1] in "xX":
+        try:
+            return int(esc[1:], 16)
+        except ValueError:
+            return 0
+    if esc.isdigit():
+        try:
+            return int(esc, 8)
+        except ValueError:
+            return 0
+    return ord(esc[-1]) if esc else 0
+
+
 def _cpp_number(tok: str) -> int:
+    if len(tok) >= 3 and tok[0] == "'" and tok[-1] == "'":
+        return _char_const(tok)
     s = tok
     # strip suffixes
     i = len(s)

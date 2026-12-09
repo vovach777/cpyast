@@ -1013,6 +1013,56 @@
   "expect_rc": 0
  },
  {
+  "name": "pp_multiline_call",
+  "src": "c/pp_multiline_call.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/pp_multiline_call.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "pp_predef",
+  "src": "c/pp_predef.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/pp_predef.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "pp_semantics",
+  "src": "c/pp_semantics.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/pp_semantics.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "pp_if_char",
+  "src": "c/pp_if_char.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/pp_if_char.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "pp_include_forms",
+  "src": "c/pp_include_forms.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/pp_include_forms.out",
+  "expect_rc": 0
+ },
+ {
   "name": "palic89_typed_enc_noise_63x65",
   "src": "c/palic89_typed_enc_noise_63x65.c",
   "args": [],
