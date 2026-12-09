@@ -13,6 +13,8 @@ import struct
 import sys
 from functools import cmp_to_key
 
+_LIBM_CBRT = None
+
 M150 = (1 << 150) - 1
 _I32 = "i" if memoryview(bytearray(4)).cast("i").itemsize == 4 else "l"
 _U32 = "I" if memoryview(bytearray(4)).cast("I").itemsize == 4 else "L"
@@ -1142,25 +1144,12 @@ class RT:
         return self._libm2(math.pow, 2.0, x, "exp2")
 
     def m_cbrt(self, x: object) -> float:
+        """libm cbrt. Python 3.11+ has math.cbrt; 3.10 calls the same symbol."""
         xf = float(x)  # type: ignore[arg-type]
-        if xf != xf or math.isinf(xf) or xf == 0.0:
-            return xf
-        ax = abs(xf)
-        # 27 is a perfect cube. libm cbrt is often 1 ulp off; gcc folds the
-        # constant to the exact double, which is what the suite prints.
-        if ax < 2.0**53 and ax == math.floor(ax):
-            n = int(ax)
-            r = int(round(n ** (1.0 / 3.0))) if n else 0
-            while r > 0 and r * r * r > n:
-                r -= 1
-            while (r + 1) * (r + 1) * (r + 1) <= n:
-                r += 1
-            if r * r * r == n:
-                return math.copysign(float(r), xf)
         fn = getattr(math, "cbrt", None)
         if fn is not None:
             return fn(xf)
-        return math.copysign(math.pow(ax, 1.0 / 3.0), xf)
+        return _cbrt_libm(xf)
 
     def m_hypot(self, x: object, y: object) -> float:
         return self._libm2(math.hypot, x, y, "hypot")
@@ -1819,6 +1808,19 @@ class RT:
         if self.err:
             sys.stderr.buffer.write(self.err)
         return rc
+
+
+def _cbrt_libm(x: float) -> float:
+    """glibc cbrt for CPython 3.10, which has no math.cbrt. pow(x, 1/3) is not it."""
+    global _LIBM_CBRT
+    if _LIBM_CBRT is None:
+        import ctypes
+        import ctypes.util
+        so = ctypes.CDLL(ctypes.util.find_library("m") or "libm.so.6")
+        so.cbrt.argtypes = [ctypes.c_double]
+        so.cbrt.restype = ctypes.c_double
+        _LIBM_CBRT = so.cbrt
+    return float(_LIBM_CBRT(x))
 
 
 def install(rt: RT | None = None) -> RT:

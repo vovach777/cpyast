@@ -1003,13 +1003,13 @@
   "expect_rc": 0
  },
  {
-  "name": "float_h_flib",
-  "src": "c/float_h_flib.c",
+  "name": "float_h_flib_rt",
+  "src": "c/float_h_flib_rt.c",
   "args": [],
   "stdin": null,
   "flags": [],
   "standalone": false,
-  "expect_out": "c/float_h_flib.out",
+  "expect_out": "c/float_h_flib_rt.out",
   "expect_rc": 0
  },
  {
