@@ -1063,6 +1063,162 @@
   "expect_rc": 0
  },
  {
+  "name": "uring_lazy",
+  "src": "c/uring_lazy.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_lazy.out",
+  "expect_rc": 0,
+  "py_max": {
+   "_M150": 0
+  }
+ },
+ {
+  "name": "uring_fuzz_s0",
+  "src": "c/uring_fuzz_s0.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_fuzz_s0.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "uring_fuzz_s1",
+  "src": "c/uring_fuzz_s1.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_fuzz_s1.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "uring_fuzz_s2",
+  "src": "c/uring_fuzz_s2.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_fuzz_s2.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "uring_fuzz_s3",
+  "src": "c/uring_fuzz_s3.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_fuzz_s3.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "uring_fuzz_s4",
+  "src": "c/uring_fuzz_s4.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_fuzz_s4.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "uring_fuzz_s5",
+  "src": "c/uring_fuzz_s5.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_fuzz_s5.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "uring_fuzz_s6",
+  "src": "c/uring_fuzz_s6.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_fuzz_s6.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "uring_fuzz_s7",
+  "src": "c/uring_fuzz_s7.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_fuzz_s7.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "uring_fuzz_s8",
+  "src": "c/uring_fuzz_s8.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_fuzz_s8.out",
+  "expect_rc": 0
+ },
+ {
+  "name": "uring_fuzz_s9",
+  "src": "c/uring_fuzz_s9.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_out": "c/uring_fuzz_s9.out",
+  "expect_rc": 0,
+  "py_max": {
+   "_M150": 0
+  }
+ },
+ {
+  "name": "uring_shift_count_u",
+  "src": "c/uring_shift_count_u.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "shift exponent",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "uring_shift_count_s",
+  "src": "c/uring_shift_count_s.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "shift exponent",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "uring_shift_count_neg",
+  "src": "c/uring_shift_count_neg.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "shift exponent",
+  "expect_rc": "nonzero"
+ },
+ {
+  "name": "uring_int128",
+  "src": "c/uring_int128.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": false,
+  "expect_err": "__int128",
+  "expect_rc": "nonzero"
+ },
+ {
   "name": "palic89_typed_enc_noise_63x65",
   "src": "c/palic89_typed_enc_noise_63x65.c",
   "args": [],

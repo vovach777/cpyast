@@ -40,7 +40,7 @@ int main(void) {
   },
   {
     id: "ring",
-    label: "Кольцо 2¹⁵⁰",
+    label: "Беззнаковые",
     source: `#include <stdio.h>
 int main(void) {
     unsigned int u = 0;

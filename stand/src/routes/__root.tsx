@@ -14,7 +14,7 @@ export const Route = createRootRoute({
       { name: "theme-color", content: "#141311" },
       {
         name: "description",
-        content: "C99 в Python: знаковые — обычный int, беззнаковые — кольцо 2^150.",
+        content: "C99 в Python: знаковые и беззнаковые — обычный int, ширина типа в точке наблюдения.",
       },
     ],
     links: [

@@ -2,8 +2,9 @@
 
 Memory model follows otcc_py: a bytearray plus memoryview casts, and a Ptr
 (buffer, byte offset, element format). Signed arithmetic stays on Python int
-and is checked only at landing points unless --trap. Unsigned values live in
-the ring 2**150; the nominal width is applied at observation points.
+and is checked only at landing points unless --trap. Unsigned arithmetic
+stays on Python int as well; the C width is applied where the value is
+observed (store, cast, compare, division, right shift, print).
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ from functools import cmp_to_key
 
 _LIBM_CBRT = None
 
-M150 = (1 << 150) - 1
 _I32 = "i" if memoryview(bytearray(4)).cast("i").itemsize == 4 else "l"
 _U32 = "I" if memoryview(bytearray(4)).cast("I").itemsize == 4 else "L"
 
@@ -330,9 +330,9 @@ class RT:
     def _mask_n(self, bits: int) -> int:
         return (1 << bits) - 1
 
-    def to_u(self, v: int) -> int:
-        """Signed or any int → unsigned ring 2**150."""
-        return int(v) & M150
+    def to_u(self, v: int, bits: int) -> int:
+        """Integer → unsigned of the given width."""
+        return int(v) & self._mask_n(bits)
 
     def settle(self, v: int, bits: int) -> int:
         return int(v) & self._mask_n(bits)
@@ -374,41 +374,38 @@ class RT:
     def add(self, a: int, b: int, signed: int, bits: int) -> int:
         if signed:
             return self._trap_s(int(a) + int(b), bits)
-        return (int(a) + int(b)) & M150
+        return int(a) + int(b)
 
     def sub(self, a: int, b: int, signed: int, bits: int) -> int:
         if signed:
             return self._trap_s(int(a) - int(b), bits)
-        return (int(a) - int(b)) & M150
+        return int(a) - int(b)
 
     def mul(self, a: int, b: int, signed: int, bits: int) -> int:
         if signed:
             return self._trap_s(int(a) * int(b), bits)
-        return (int(a) * int(b)) & M150
+        return int(a) * int(b)
 
     def neg(self, a: int, signed: int, bits: int) -> int:
         if signed:
             if self.trap and int(a) == -(1 << (bits - 1)):
                 self.fail("signed integer overflow")
             return self._trap_s(-int(a), bits)
-        return (-int(a)) & M150
+        return -int(a)
 
     def bnot(self, a: int, signed: int, bits: int) -> int:
         if signed:
             return self._trap_s(~int(a), bits)
-        return (~int(a)) & M150
+        return ~int(a)
 
     def band(self, a: int, b: int, signed: int, bits: int) -> int:
-        r = int(a) & int(b)
-        return r if signed else (r & M150)
+        return int(a) & int(b)
 
     def bor(self, a: int, b: int, signed: int, bits: int) -> int:
-        r = int(a) | int(b)
-        return r if signed else (r & M150)
+        return int(a) | int(b)
 
     def bxor(self, a: int, b: int, signed: int, bits: int) -> int:
-        r = int(a) ^ int(b)
-        return r if signed else (r & M150)
+        return int(a) ^ int(b)
 
     def cdiv(self, a: int, b: int) -> int:
         if a >= 0 and b > 0:
@@ -456,37 +453,27 @@ class RT:
             self.fail("division by zero")
         return self.settle(a, bits) % bb
 
+    def shcount(self, n: int, bits: int) -> int:
+        bb = int(n)
+        if bb < 0 or bb >= int(bits):
+            self.fail("shift exponent out of range")
+        return bb
+
     def shl(self, a: int, b: int, signed: int, bits: int) -> int:
-        bb = int(b)
+        bb = self.shcount(b, bits)
         if signed:
             if self.trap:
-                if bb < 0 or bb >= bits:
-                    self.fail("shift exponent out of range")
                 if int(a) < 0:
                     self.fail("left shift of negative value")
                 return self._trap_s(int(a) << bb, bits)
             return int(a) << bb
-        if self.trap and (bb < 0 or bb >= bits):
-            # unsigned shift range is defined only for 0..bits-1; out of range is UB
-            self.fail("shift exponent out of range")
-        if bb < 0:
-            bb = 0
-        return (int(a) << bb) & M150
+        return int(a) << bb
 
     def shr(self, a: int, b: int, signed: int, bits: int) -> int:
-        bb = int(b)
+        bb = self.shcount(b, bits)
         if signed:
-            if self.trap and (bb < 0 or bb >= bits):
-                self.fail("shift exponent out of range")
-            if bb < 0:
-                bb = 0
             return int(a) >> bb
-        aa = self.settle(a, bits)
-        if self.trap and (bb < 0 or bb >= bits):
-            self.fail("shift exponent out of range")
-        if bb < 0:
-            bb = 0
-        return aa >> bb
+        return self.settle(a, bits) >> bb
 
     def truth_s(self, v: int) -> bool:
         return int(v) != 0

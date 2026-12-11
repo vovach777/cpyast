@@ -7,7 +7,8 @@ A forward goto that does not enter a loop, switch, or if is a local flag.
 A backward goto, a jump into a loop or switch, or Duff's device is a local
 program counter in that function only. Integer rules are the ones in the cpyast spec,
 not the otcc dialect: signed values are unbounded until a landing point,
-unsigned values stay in the 2**150 ring. float is np.float32 after every
+unsigned values stay unbounded too and are reduced to their C width only
+where that width is observed. float is np.float32 after every
 operation (C promotion, not NumPy's); double is a Python float.
 --float-eval=double keeps float in a Python float and rounds only on store.
 """
@@ -388,7 +389,7 @@ class Compiler:
         self._loop_label_names: dict[int, set[str]] = {}
         self._sw_label_names: dict[int, set[str]] = {}
         self.tmp_i = 0
-        self.used_py: set[str] = {"_M150", "_LMAP", "_rt"}
+        self.used_py: set[str] = {"_LMAP", "_rt"}
         self.globals_assigned: set[str] = set()
         self.escapes: set[str] = set()
         self.funcs_ast: list[ast.stmt] = []
@@ -1270,20 +1271,11 @@ class Compiler:
             return expr.value
         return None
 
-    def m150(self, expr: ast.expr) -> ast.expr:
-        v = self._const_int(expr)
-        if v is not None:
-            return self.const(v & ((1 << 150) - 1))
-        return ast.BinOp(left=expr, op=ast.BitAnd(), right=self.nm("_M150"))
-
     def mask_n(self, expr: ast.expr, bits: int) -> ast.expr:
+        """Reduce expr modulo 2**bits. Unsigned debt is allowed until here."""
         v = self._const_int(expr)
         if v is not None:
-            if bits >= 150:
-                return self.const(v & ((1 << 150) - 1))
             return self.const(v & ((1 << bits) - 1))
-        if bits >= 150:
-            return self.m150(expr)
         limit = (1 << bits) - 1
         expr = self._peel_wide_mask(expr, limit)
         have = self._mask_const(expr)
@@ -1303,18 +1295,16 @@ class Compiler:
             c = self._const_int(side)
             if c is not None and c >= 0:
                 return c
-            if isinstance(side, ast.Name) and side.id == "_M150":
-                return (1 << 150) - 1
         return None
 
     def _peel_wide_mask(self, expr: ast.expr, limit: int) -> ast.expr:
         have = self._mask_const(expr)
         if have is None or have <= limit or not isinstance(expr, ast.BinOp):
             return expr
-        if isinstance(expr.right, ast.Name) and expr.right.id == "_M150":
-            return expr.left
-        if isinstance(expr.left, ast.Name) and expr.left.id == "_M150":
-            return expr.right
+        # K & e  equals  e  in the low bits of `limit` only when K has all of
+        # those bits set. 0xFFFF0001 covers a 32-bit mask and not a 16-bit one.
+        if (have & limit) != limit:
+            return expr
         if self._const_int(expr.right) == have:
             return expr.left
         if self._const_int(expr.left) == have:
@@ -1334,7 +1324,11 @@ class Compiler:
         if isinstance(expr, ast.NamedExpr):
             return self.value_bits(expr.value)
         if isinstance(expr, ast.IfExp):
-            return self.value_bits(expr.body)
+            a = self.value_bits(expr.body)
+            b = self.value_bits(expr.orelse)
+            if a is None or b is None:
+                return None
+            return max(a, b)
         v = self._const_int(expr)
         if v is not None:
             return self._signed_bits(v)
@@ -1375,7 +1369,7 @@ class Compiler:
         if isinstance(expr, ast.NamedExpr):
             return self._expr_nonneg(expr.value)
         if isinstance(expr, ast.IfExp):
-            return self._expr_nonneg(expr.body)
+            return self._expr_nonneg(expr.body) and self._expr_nonneg(expr.orelse)
         v = self._const_int(expr)
         if v is not None:
             return v >= 0
@@ -1555,6 +1549,8 @@ class Compiler:
         if "double" in names:
             self.uses_float = True
             return self.DOUBLE
+        if "__int128" in names or "__int128_t" in names or "__uint128_t" in names:
+            self.err("unsupported type '__int128'", node)
         if "struct" in names or "union" in names or "enum" in names:
             # pycparser usually hands these as Struct/Union/Enum nodes, not names.
             self.err("struct/union/enum are not in this milestone (M3)", node)
@@ -1769,15 +1765,18 @@ class Compiler:
                 return self.rt("narrow_s", [expr, self.const(dst.bits), self.const(dst.pretty())])
             return expr
         if src.signed and not dst.signed:
-            return self.m150(expr)
+            return self.mask_n(expr, dst.bits)
         if not src.signed and dst.signed:
             # Value-preserving when dest can hold every src value; else gcc wrap.
             if dst.bits > src.bits:
                 return self.mask_n(expr, src.bits)
             return self.rt("to_s", [expr, self.const(dst.bits)])
-        # unsigned → unsigned
+        # unsigned → unsigned. Wider dest zero-extends the source width;
+        # a narrower dest wraps. Same width keeps any still-lazy debt.
         if dst.bits > src.bits:
             return self.mask_n(expr, src.bits)
+        if dst.bits < src.bits:
+            return self.mask_n(expr, dst.bits)
         return expr
 
     def convert(self, expr: ast.expr, src: Ty, dst: Ty, explicit: bool, node: object | None = None) -> ast.expr:
@@ -1865,6 +1864,8 @@ class Compiler:
         return self.mask_n(iv, dst.bits)
 
     def _to_float_dst(self, expr: ast.expr, src: Ty, dst: Ty) -> ast.expr:
+        if src.kind == "int" and not src.signed:
+            expr = self.mask_n(expr, max(src.bits, 1))
         if dst.bits >= 64:
             return self._as_f64(expr, src)
         if src.kind == "float" and src.bits <= 32 and self.float_eval != "double":
@@ -1872,6 +1873,8 @@ class Compiler:
         return self._round_store_f32(expr)
 
     def _as_f64(self, expr: ast.expr, ty: Ty) -> ast.expr:
+        if ty.kind == "int" and not ty.signed:
+            expr = self.mask_n(expr, max(ty.bits, 1))
         if ty.kind == "float" and ty.bits >= 64:
             return expr
         if ty.kind == "float" and ty.bits <= 32 and self.float_eval == "double":
@@ -1882,6 +1885,8 @@ class Compiler:
 
     def _as_f32(self, expr: ast.expr, ty: Ty) -> ast.expr:
         self.uses_float = True
+        if ty.kind == "int" and not ty.signed:
+            expr = self.mask_n(expr, max(ty.bits, 1))
         if ty.kind == "float" and ty.bits <= 32:
             return expr
         if isinstance(expr, ast.Constant) and type(expr.value) is int:
@@ -2006,7 +2011,7 @@ class Compiler:
         if v is not None:
             if ty.kind == "int" and not ty.signed:
                 bits = max(ty.bits, 1)
-                v = v & (((1 << 150) - 1) if bits >= 150 else ((1 << bits) - 1))
+                v = v & ((1 << bits) - 1)
             return self.const(v != 0)
         if ty.kind == "ptr":
             return expr
@@ -2218,16 +2223,12 @@ class Compiler:
             self.err(f"unary '{op}' on {t.pretty()}", node)
         e, t = self.promote(e, t)
         if op == "-":
-            if not self.trap and t.signed:
-                return ast.UnaryOp(op=ast.USub(), operand=e), t
             if not self.trap:
-                return self.m150(ast.UnaryOp(op=ast.USub(), operand=e)), t
+                return ast.UnaryOp(op=ast.USub(), operand=e), t
             return self.rt("neg", [e, self.const(int(t.signed)), self.const(t.bits)]), t
         if op == "~":
-            if not self.trap and t.signed:
-                return ast.UnaryOp(op=ast.Invert(), operand=e), t
             if not self.trap:
-                return self.m150(ast.UnaryOp(op=ast.Invert(), operand=e)), t
+                return ast.UnaryOp(op=ast.Invert(), operand=e), t
             return self.rt("bnot", [e, self.const(int(t.signed)), self.const(t.bits)]), t
         self.err(f"unsupported unary {op}", node)
         raise AssertionError
@@ -2355,16 +2356,41 @@ class Compiler:
         be, bt = self.promote(be, bt)
         if not bt.signed:
             be = self.mask_n(be, bt.bits)
+        cv = self._shift_count_const(be)
+        if cv is not None and (cv < 0 or cv >= at.bits):
+            self.err("shift exponent out of range", node)
         if self.trap:
             method = "shl" if op == "<<" else "shr"
             return self.rt(method, [ae, be, self.const(int(at.signed)), self.const(at.bits)]), at
+        if cv is None:
+            be = self._check_shift_count(be, at.bits)
         if op == ">>":
             left = ae if at.signed else self.mask_n(ae, at.bits)
             return ast.BinOp(left=left, op=ast.RShift(), right=be), at
-        raw = ast.BinOp(left=ae, op=ast.LShift(), right=be)
-        if at.signed:
-            return raw, at
-        return self.m150(raw), at
+        return ast.BinOp(left=ae, op=ast.LShift(), right=be), at
+
+    def _shift_count_const(self, expr: ast.expr) -> int | None:
+        v = self._const_int(expr)
+        if v is not None:
+            return v
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
+            inner = self._const_int(expr.operand)
+            if inner is not None:
+                return -inner
+        return None
+
+    def _check_shift_count(self, be: ast.expr, bits: int) -> ast.expr:
+        """0 <= n < bits, or the same runtime error as rt.shcount. n runs once."""
+        t = self.tmp()
+        return ast.IfExp(
+            test=ast.Compare(
+                left=self.const(0),
+                ops=[ast.LtE(), ast.Lt()],
+                comparators=[self.walrus(t, be), self.const(bits)],
+            ),
+            body=self.nm(t),
+            orelse=self.rt("fail", [self.const("shift exponent out of range")]),
+        )
 
     _CMP_AST = {
         "<": ast.Lt,
@@ -2384,7 +2410,8 @@ class Compiler:
     }
 
     def apply_bin(self, op: str, ae: ast.expr, be: ast.expr, ty: Ty) -> ast.expr:
-        """otcc_py shape: signed ops are Python operators; unsigned wraps in 2**150.
+        """Signed ops are Python operators. Unsigned + - * << ~ - stay lazy;
+        the C width is applied at observation points.
 
         --trap keeps the checked runtime helpers. Division toward zero stays a
         helper because Python // floors.
@@ -2430,15 +2457,17 @@ class Compiler:
                 right=self.mask_n(be, ty.bits),
             )
         raw = ast.BinOp(left=ae, op=self._ARITH_AST[op](), right=be)
-        if ty.signed or op in ("&", "|", "^"):
-            return raw
-        return self.m150(raw)
+        return raw
 
     def _fold_bin(self, op: str, a: int, b: int, ty: Ty) -> int | None:
         if op in ("/", "%") and b == 0:
             return None
         if op in ("<<", ">>") and b < 0:
             return None
+        if not ty.signed:
+            m = (1 << ty.bits) - 1
+            a &= m
+            b &= m
         try:
             if op == "+":
                 r = a + b
@@ -2472,9 +2501,9 @@ class Compiler:
                 return None
         except (OverflowError, ValueError):
             return None
-        if ty.signed or op in ("&", "|", "^", "/", "%"):
-            return r
-        return r & ((1 << 150) - 1)
+        if not ty.signed and op not in ("<", ">", "<=", ">=", "==", "!="):
+            return r & ((1 << ty.bits) - 1)
+        return r
 
     def gen_ternary(self, node: c_ast.TernaryOp) -> tuple[ast.expr, Ty]:
         ce, ct = self.gen_expr(node.cond)
@@ -2926,10 +2955,16 @@ class Compiler:
                     # The callee copies. Pass the address of this object.
                     call_args.append(e)
                 else:
-                    call_args.append(self.convert(e, t, pty, False, a))
+                    call_args.append(self._observe_arg(self.convert(e, t, pty, False, a), pty))
             else:
                 call_args.append(self.vararg(e, t))
         return ast.Call(func=callee, args=call_args, keywords=[]), fty.ret
+
+    def _observe_arg(self, e: ast.expr, ty: Ty) -> ast.expr:
+        """A parameter is stored as if it already fits. Unsigned debt ends here."""
+        if ty.kind == "int" and not ty.signed:
+            return self.mask_n(e, ty.bits)
+        return e
 
     def vararg(self, e: ast.expr, t: Ty) -> ast.expr:
         if t.kind in ("ptr", "func") or self._is_agg(t):
@@ -3987,13 +4022,20 @@ class Compiler:
         ce, ct = self.promote(ce, ct)
         if ct.kind != "int":
             self.err("switch quantity is not an integer", node)
+        if not ct.signed:
+            ce = self.mask_n(ce, ct.bits)
         cond = self.tmp()
         run = self.tmp()
         labels: list[int] = []
 
+        def case_bits(lab: int) -> int:
+            if ct.signed:
+                return lab
+            return lab & ((1 << ct.bits) - 1)
+
         def walk_labels(n: c_ast.Node) -> None:
             if isinstance(n, c_ast.Case):
-                labels.append(self.const_eval(n.expr))
+                labels.append(case_bits(self.const_eval(n.expr)))
                 for s in n.stmts or []:
                     walk_labels(s)
             elif isinstance(n, (c_ast.Default, c_ast.Compound)):
@@ -4033,7 +4075,7 @@ class Compiler:
                         test=ast.Compare(
                             left=self.nm(cond),
                             ops=[ast.Eq()],
-                            comparators=[self.const(self.const_eval(n.expr))],
+                            comparators=[self.const(case_bits(self.const_eval(n.expr)))],
                         ),
                         body=[ast.Assign(targets=[self.nm(run, ast.Store())], value=self.const(True))],
                         orelse=[],
@@ -4331,7 +4373,7 @@ class Compiler:
                 # already registered; ignore empty
                 if not isinstance(ext, (c_ast.Decl, c_ast.FuncDef)):
                     pass
-        body = self._preamble_rt() + self._preamble_float() + [self._preamble_m150(), self._preamble_lmap()] + self.funcs_ast + self.inits
+        body = self._preamble_rt() + self._preamble_float() + [self._preamble_lmap()] + self.funcs_ast + self.inits
         if self.main_py is not None:
             body.append(self._preamble_entry())
         if not self.funcs_ast and not self.inits:
@@ -4417,9 +4459,6 @@ class Compiler:
                 call = ast.Call(func=self.nm("float"), args=[call], keywords=[])
             consts.append(ast.Assign(targets=[self.nm(name, ast.Store())], value=call))
         return [sel, *consts]
-
-    def _preamble_m150(self) -> ast.stmt:
-        return ast.Assign(targets=[self.nm("_M150", ast.Store())], value=self.const((1 << 150) - 1))
 
     def _preamble_entry(self) -> ast.stmt:
         call = ast.Call(
@@ -5266,7 +5305,7 @@ def _cmod(a: int, b: int) -> int:
 
 _HEADER = '''# generated by cpyast — C translated to a Python ast.Module
 # codegen follows otcc_py: signed arithmetic is plain Python int;
-# unsigned values live in the 2**150 ring and settle at observation points
+# unsigned arithmetic stays lazy and is reduced to the C width at observation
 '''
 
 
