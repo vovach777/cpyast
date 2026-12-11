@@ -86,7 +86,7 @@ class Ty:
                 self.kind,
                 self.name,
                 self.size,
-                tuple((n, t.key(), o) for n, t, o in self.fields),
+                tuple((f[0], f[1].key(), f[2], f[3] if len(f) > 3 else None) for f in self.fields),
             )
         return (self.kind, self.name)
 
@@ -136,6 +136,7 @@ class LV:
     sym: Sym | None = None
     base: ast.expr | None = None
     index: ast.expr | None = None
+    bf: tuple[int, int] | None = None
 
 
 @dataclass
@@ -247,9 +248,55 @@ BUILTIN_FUNCS = {
     "fmax": "m_fmax",
     "isnan": "m_isnan",
     "isinf": "m_isinf",
+    "vprintf": "vprintf",
+    "vfprintf": "vfprintf",
+    "vsprintf": "vsprintf",
+    "vsnprintf": "vsnprintf",
+    "sscanf": "sscanf",
+    "fgets": "fgets",
+    "fputs": "fputs",
+    "ungetc": "ungetc",
+    "fflush": "fflush",
+    "fseek": "fseek",
+    "ftell": "ftell",
+    "rewind": "rewind",
+    "feof": "feof",
+    "ferror": "ferror",
+    "clearerr": "clearerr",
+    "perror": "perror",
+    "memchr": "memchr",
+    "strrchr": "strrchr",
+    "strcspn": "strcspn",
+    "strspn": "strspn",
+    "strpbrk": "strpbrk",
+    "strncat": "strncat",
+    "strdup": "strdup",
+    "strerror": "strerror",
+    "strtol": "strtol",
+    "strtoul": "strtoul",
+    "strtoll": "strtoll",
+    "strtoull": "strtoull",
+    "strtod": "strtod",
+    "atol": "atol",
+    "atoll": "atoll",
+    "atof": "atof",
+    "llabs": "cllabs",
+    "bsearch": "bsearch",
+    "getenv": "getenv",
+    "isxdigit": "isxdigit",
+    "ispunct": "ispunct",
+    "isprint": "isprint",
+    "isgraph": "isgraph",
+    "iscntrl": "iscntrl",
+    "isblank": "isblank",
+    "__cpyast_errno_loc": "errno_loc",
+    "__cpyast_va_start": "va_start",
+    "__cpyast_va_end": "va_end",
+    "__cpyast_va_copy": "va_copy",
+    "__cpyast_va_arg": "va_arg",
 }
 
-BUILTIN_OBJS = {"stdout": "stdout", "stderr": "stderr"}
+BUILTIN_OBJS = {"stdin": "cstdin", "stdout": "stdout", "stderr": "stderr"}
 
 
 def _unescape(body: str) -> bytes:
@@ -349,6 +396,7 @@ class Compiler:
         self.main_py: str | None = None
         self.main_params = 0
         self.fn_names: list[str] = []
+        self._emitted_globals: set[str] = set()
         self.file = "<input>"
         self.lmap: dict[tuple[str, int], tuple[str, int, str]] = {}
         self.fit_bits: dict[str, int] = {}
@@ -488,15 +536,25 @@ class Compiler:
         tname = self._tag_name(kind, name)
         # Register incomplete first so `struct node { struct node *next; }` resolves.
         self.tags[(kind, tname)] = Ty(kind, name=tname, size=0, align=1)
-        raw: list[tuple[str, Ty]] = []
+        raw: list[tuple[str | None, Ty, int | None]] = []
         for d in st.decls:
             if not isinstance(d, c_ast.Decl):
                 self.err("unsupported aggregate member", d)
-            if getattr(d, "bitsize", None) is not None:
-                self.err("bitfields are not in this milestone", d)
-            if not d.name:
+            bs_node = getattr(d, "bitsize", None)
+            bs: int | None = None
+            fty = self.type_of(d.type)
+            if bs_node is not None:
+                bs = self.const_eval(bs_node)
+                rfty = self.resolve(fty)
+                if not self._is_int(rfty):
+                    self.err("bit-field has non-integer type", d)
+                if bs < 0 or bs > rfty.bits:
+                    self.err("invalid bit-field width", d)
+                if bs == 0 and d.name:
+                    self.err("zero width for named bit-field", d)
+            elif not d.name:
                 self.err("unnamed aggregate member is not supported", d)
-            raw.append((d.name, self.type_of(d.type)))
+            raw.append((d.name, fty, bs))
         size, align, fields = self._layout(kind, raw)
         done = Ty(kind, name=tname, fields=fields, size=size, align=align)
         self.tags[(kind, tname)] = done
@@ -555,18 +613,20 @@ class Compiler:
             return base
         return self.rt("padd", [base, nbytes, self.const("B")])
 
-    def _field(self, ty: Ty, fname: str, node: object) -> tuple[Ty, int]:
+    def _field(self, ty: Ty, fname: str, node: object) -> tuple[Ty, int, tuple[int, int] | None]:
         ty = self.resolve(ty)
         if ty.kind not in ("struct", "union"):
             self.err(f"member '{fname}' of non-aggregate", node)
-        for n, fty, off in ty.fields:
-            if n == fname:
-                return self.resolve(fty), off
+        for f in ty.fields:
+            if f[0] == fname:
+                return self.resolve(f[1]), f[2], (f[3] if len(f) > 3 else None)
         self.err(f"no member named '{fname}'", node)
         raise AssertionError
 
-    def _member_lv(self, base: ast.expr, fty: Ty, off: int) -> LV:
+    def _member_lv(self, base: ast.expr, fty: Ty, off: int, bf: tuple[int, int] | None = None) -> LV:
         fty = self.resolve(fty)
+        if bf is not None:
+            return LV("bf", fty, base=base, index=self.const(off), bf=bf)
         if fty.kind == "arr":
             addr = self._padd_bytes(base, self.const(off))
             kind, leaf = self.leaf_info(fty)
@@ -587,6 +647,8 @@ class Compiler:
 
     def _lv_addr(self, lv: LV) -> ast.expr:
         """Address of the object the lvalue denotes."""
+        if lv.kind == "bf":
+            self.err("cannot take address of bit-field")
         if lv.kind == "name":
             assert lv.py is not None
             return self.nm(lv.py)
@@ -831,11 +893,13 @@ class Compiler:
             item = exprs[pos[0]]
             if isinstance(item, c_ast.NamedInitializer):
                 break
-            _nm, fty, off = fields[fi]
+            finfo = fields[fi]
+            _nm, fty, off = finfo[0], finfo[1], finfo[2]
+            bf = finfo[3] if len(finfo) > 3 else None
             fty = self.resolve(fty)
-            if self._stop_elision(fty, item):
+            if bf is None and self._stop_elision(fty, item):
                 break
-            if self._wants_elision(fty, item):
+            if bf is None and self._wants_elision(fty, item):
                 before = pos[0]
                 sub, scalar = self._field_view(addr, fty, off)
                 stmts.extend(self._elide_into(sub, fty, exprs, pos, scalar, node))
@@ -844,7 +908,7 @@ class Compiler:
                 fi += 1
                 continue
             pos[0] += 1
-            stmts.extend(self._init_field_one(addr, fty, off, item, node))
+            stmts.extend(self._init_field_one(addr, fty, off, item, node, bf))
             fi += 1
         return stmts
 
@@ -858,8 +922,14 @@ class Compiler:
                 return self.rt("cast", [sub, self.const("P")]), True
         return sub, False
 
-    def _init_field_one(self, addr: ast.expr, fty: Ty, off: int, expr: c_ast.Node, node: object) -> list[ast.stmt]:
+    def _init_field_one(self, addr: ast.expr, fty: Ty, off: int, expr: c_ast.Node, node: object, bf: tuple[int, int] | None = None) -> list[ast.stmt]:
         fty = self.resolve(fty)
+        if bf is not None:
+            e, t = self.gen_expr(expr)
+            val = self.convert(e, t, fty, False, expr)
+            bit_off, width = bf
+            signed = 1 if (fty.signed and fty.name != "_Bool") else 0
+            return [ast.Expr(value=self.rt("bf_wr", [addr, self.const(off), self.const(bit_off), self.const(width), self.const(signed), val]))]
         if isinstance(expr, c_ast.InitList) or (
             fty.kind == "arr" and isinstance(expr, c_ast.Constant) and expr.type == "string"
         ):
@@ -922,14 +992,20 @@ class Compiler:
                 fname = d0.name if isinstance(d0, c_ast.ID) else None
                 if not fname:
                     self.err("unsupported field designator", item)
-                fi = next((k for k, (n, _, _) in enumerate(fields) if n == fname), -1)
+                fi = next((k for k, f in enumerate(fields) if f[0] == fname), -1)
                 if fi < 0:
                     self.err(f"no member named '{fname}'", item)
                 expr = item.expr
             if fi >= len(fields):
                 self.err("too many initializers", item)
-            _nm, fty, off = fields[fi]
+            finfo = fields[fi]
+            _nm, fty, off = finfo[0], finfo[1], finfo[2]
+            bf = finfo[3] if len(finfo) > 3 else None
             fty = self.resolve(fty)
+            if bf is not None:
+                stmts.extend(self._init_field_one(addr, fty, off, expr, node, bf))
+                fi += 1
+                continue
             if isinstance(expr, c_ast.InitList) or (
                 fty.kind == "arr" and isinstance(expr, c_ast.Constant) and expr.type == "string"
             ):
@@ -1013,30 +1089,59 @@ class Compiler:
         self.anon_i += 1
         return f"__anon{self.anon_i}"
 
-    def _layout(self, kind: str, fields: list[tuple[str, Ty]]) -> tuple[int, int, tuple]:
+    def _layout(self, kind: str, fields: list[tuple[str | None, Ty, int | None]]) -> tuple[int, int, tuple]:
         align = 1
         out: list[tuple] = []
         if kind == "union":
             size = 0
-            for name, ty in fields:
+            for name, ty, bs in fields:
                 ty = self.resolve(ty)
-                align = max(align, self.align_of(ty))
-                size = max(size, self.sizeof(ty))
-                out.append((name, ty, 0))
+                if bs is not None:
+                    if bs == 0:
+                        continue
+                    if name:
+                        align = max(align, self.align_of(ty))
+                        size = max(size, self.sizeof(ty))
+                        out.append((name, ty, 0, (0, bs)))
+                    else:
+                        size = max(size, (bs + 7) // 8)
+                else:
+                    align = max(align, self.align_of(ty))
+                    size = max(size, self.sizeof(ty))
+                    out.append((name, ty, 0, None))
             if align:
                 size = (size + align - 1) // align * align
             return size, align, tuple(out)
-        off = 0
-        for name, ty in fields:
+        bit_pos = 0
+        for name, ty, bs in fields:
             ty = self.resolve(ty)
             a = self.align_of(ty)
-            align = max(align, a)
-            off = (off + a - 1) // a * a
-            out.append((name, ty, off))
-            off += self.sizeof(ty)
+            if bs is not None:
+                unit_bits = self.sizeof(ty) * 8
+                if bs == 0:
+                    if bit_pos % unit_bits != 0:
+                        bit_pos = (bit_pos + unit_bits - 1) // unit_bits * unit_bits
+                    continue
+                if name:
+                    align = max(align, a)
+                rem = bit_pos % unit_bits
+                if rem != 0 and rem + bs > unit_bits:
+                    bit_pos = (bit_pos + unit_bits - 1) // unit_bits * unit_bits
+                byte_off = bit_pos // 8
+                bit_in_byte = bit_pos % 8
+                if name:
+                    out.append((name, ty, byte_off, (bit_in_byte, bs)))
+                bit_pos += bs
+            else:
+                off = (bit_pos + 7) // 8
+                align = max(align, a)
+                off = (off + a - 1) // a * a
+                out.append((name, ty, off, None))
+                bit_pos = (off + self.sizeof(ty)) * 8
+        size = (bit_pos + 7) // 8
         if align:
-            off = (off + align - 1) // align * align
-        return off, align, tuple(out)
+            size = (size + align - 1) // align * align
+        return size, align, tuple(out)
 
     # -- diagnostics / ast helpers ------------------------------------------
 
@@ -1548,7 +1653,9 @@ class Compiler:
             return None
         field = ref.field
         fname = field.name if isinstance(field, c_ast.ID) else str(field)
-        _fty, off = self._field(sty, fname, node)
+        _fty, off, bf = self._field(sty, fname, node)
+        if bf is not None:
+            self.err('cannot take offsetof bit-field', node)
         return off
 
     def const_eval(self, node: c_ast.Node) -> int:
@@ -1786,7 +1893,7 @@ class Compiler:
     def _np32(self, expr: ast.expr) -> ast.expr:
         self.uses_float = True
         return ast.Call(
-            func=ast.Attribute(value=self.nm("_np"), attr="float32", ctx=ast.Load()),
+            func=self.nm("_f32"),
             args=[expr],
             keywords=[],
         )
@@ -2059,13 +2166,13 @@ class Compiler:
 
     def gen_id(self, node: c_ast.ID) -> tuple[ast.expr, Ty]:
         sym = self.lookup(node.name, node)
-        if sym.kind == "builtin" and sym.builtin in ("stdout", "stderr"):
+        if sym.kind == "builtin" and sym.builtin in BUILTIN_OBJS.values():
             return self.rt_attr(sym.builtin), sym.ty
         if sym.kind == "enum":
             return self.const(int(sym.init)), self.INT
         if sym.kind == "func" or sym.builtin in BUILTIN_FUNCS.values() or sym.name in BUILTIN_FUNCS:
             return self.nm(sym.py), sym.ty
-        if sym.escaped and sym.ty.kind == "int":
+        if sym.escaped and sym.ty.kind in ("int", "ptr"):
             return self.rt("rd", [self.nm(sym.py), self.const(0)]), sym.ty
         if sym.escaped and sym.ty.kind == "float":
             loaded = self._mv_load(self.nm(sym.py), self.const(0))
@@ -2145,6 +2252,11 @@ class Compiler:
                 return self.sizeof(ty.pointee)  # type: ignore[arg-type]
             if ty.kind == "ptr":
                 return self.sizeof(ty.pointee)  # type: ignore[arg-type]
+        if isinstance(node, c_ast.StructRef):
+            lv = self.as_lvalue(node)
+            if lv.kind == "bf":
+                self.err("cannot apply sizeof to bit-field", node)
+            return self.sizeof(lv.ty)
         if isinstance(node, c_ast.Constant) and node.type == "string":
             return len(decode_string(node.value)) + 1
         # Fallback: generate nothing, ask type via a throwaway? Keep it strict.
@@ -2399,7 +2511,7 @@ class Compiler:
                 self.err("function is not assignable", node)
             if self._is_agg(ty):
                 return LV("addr", ty, py=sym.py, sym=sym, base=self.nm(sym.py), index=self.const(0))
-            if sym.escaped and ty.kind == "int":
+            if sym.escaped and ty.kind in ("int", "ptr"):
                 return LV("mem", ty, py=sym.py, sym=sym, base=self.nm(sym.py), index=self.const(0))
             if sym.escaped and ty.kind == "float":
                 return LV("mem", ty, py=sym.py, sym=sym, base=self.nm(sym.py), index=self.const(0))
@@ -2440,11 +2552,11 @@ class Compiler:
                 base = be
                 if self._view_fmt(bt.pointee) != "B":
                     base = self.rt("cast", [base, self.const("B")])
-                fty, off = self._field(sty, fname, node)
-                return self._member_lv(base, fty, off)
+                fty, off, bf = self._field(sty, fname, node)
+                return self._member_lv(base, fty, off, bf)
             loc = self._struct_loc(node.name)
-            fty, off = self._field(loc.ty, fname, node)
-            return self._member_lv(self._lv_addr(loc), fty, off)
+            fty, off, bf = self._field(loc.ty, fname, node)
+            return self._member_lv(self._lv_addr(loc), fty, off, bf)
         self.err("not an lvalue", node)
         raise AssertionError
 
@@ -2480,6 +2592,11 @@ class Compiler:
         if lv.kind == "pref":
             assert lv.base is not None and lv.index is not None
             return self.rt("pload", [lv.base, lv.index])
+        if lv.kind == "bf":
+            assert lv.base is not None and lv.index is not None and lv.bf is not None
+            bit_off, width = lv.bf
+            signed = 1 if (lv.ty.signed and lv.ty.name != "_Bool") else 0
+            return self.rt("bf_rd", [lv.base, lv.index, self.const(bit_off), self.const(width), self.const(signed)])
         if lv.kind == "byte":
             assert lv.base is not None and lv.index is not None
             return self._mem_float(self._tag_load(self._byte_load(lv.base, lv.index, lv.ty), lv.ty), lv.ty)
@@ -2551,6 +2668,11 @@ class Compiler:
                 return self.seq([self.rt("pstore", [lv.base, lv.index, value]), value])
             t = self.tmp()
             return self.seq([self.walrus(t, value), self.rt("pstore", [lv.base, lv.index, self.nm(t)]), self.nm(t)])
+        if lv.kind == "bf":
+            assert lv.base is not None and lv.index is not None and lv.bf is not None
+            bit_off, width = lv.bf
+            signed = 1 if (lv.ty.signed and lv.ty.name != "_Bool") else 0
+            return self.rt("bf_wr", [lv.base, lv.index, self.const(bit_off), self.const(width), self.const(signed), value])
         if lv.kind == "byte":
             assert lv.base is not None and lv.index is not None
             return self._byte_store_expr(lv.base, lv.index, lv.ty, value)
@@ -2607,6 +2729,11 @@ class Compiler:
         if lv.kind == "pref":
             assert lv.base is not None and lv.index is not None
             return [ast.Expr(value=self.rt("pstore", [lv.base, lv.index, value]))]
+        if lv.kind == "bf":
+            assert lv.base is not None and lv.index is not None and lv.bf is not None
+            bit_off, width = lv.bf
+            signed = 1 if (lv.ty.signed and lv.ty.name != "_Bool") else 0
+            return [ast.Expr(value=self.rt("bf_wr", [lv.base, lv.index, self.const(bit_off), self.const(width), self.const(signed), value]))]
         if lv.kind == "byte":
             assert lv.base is not None and lv.index is not None
             return self._byte_store_stmts(lv.base, lv.index, lv.ty, value)
@@ -2670,12 +2797,12 @@ class Compiler:
             rhs, rt = self.gen_expr(node.rvalue)
             if not self._is_agg(rt):
                 self.err("assignment from a non-structure", node)
-            use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e)
+            use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e, lv.bf)
             return [ast.Expr(value=p) for p in pinned] + self.store_stmts(use, rhs)
         pinned, base_e, idx_e = self.pin(lv)
         stmts: list[ast.stmt] = [ast.Expr(value=p) for p in pinned]
         rhs, rt = self.gen_expr(node.rvalue)
-        use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e)
+        use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e, lv.bf)
         if node.op == "=":
             val = self.convert(rhs, rt, lv.ty, False, node)
         else:
@@ -2691,7 +2818,7 @@ class Compiler:
         # is lvalue first (C does not sequence them; we pick left then right).
         pinned, base_e, idx_e = self.pin(lv)
         rhs, rt = self.gen_expr(node.rvalue)
-        use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e)
+        use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e, lv.bf)
         if self._is_agg(lv.ty):
             if node.op != "=":
                 self.err("compound assignment of a structure", node)
@@ -2748,7 +2875,7 @@ class Compiler:
         delta = 1 if node.op in ("++", "p++") else -1
         lv = self.as_lvalue(node.expr)
         pinned, base_e, idx_e = self.pin(lv)
-        use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e)
+        use = LV(lv.kind, lv.ty, lv.py, lv.sym, base_e, idx_e, lv.bf)
         old = self.load(use)
         t = self.tmp()
         one = self.const(1)
@@ -2805,7 +2932,7 @@ class Compiler:
         return ast.Call(func=callee, args=call_args, keywords=[]), fty.ret
 
     def vararg(self, e: ast.expr, t: Ty) -> ast.expr:
-        if t.kind == "ptr":
+        if t.kind in ("ptr", "func") or self._is_agg(t):
             return e
         if t.kind == "float":
             if t.bits >= 64 or self.float_eval == "double":
@@ -2926,6 +3053,126 @@ class Compiler:
             base, _ = arg(0)
             compar, _ = arg(3)
             return self.rt("qsort", [base, narg(1, self.SIZE), narg(2, self.SIZE), compar]), self.VOID
+        if meth == "bsearch":
+            key, _ = arg(0)
+            base, _ = arg(1)
+            compar, _ = arg(4)
+            return self.rt("bsearch", [key, base, narg(2, self.SIZE), narg(3, self.SIZE), compar]), VP
+        if meth == "vprintf":
+            fmt, _ = arg(0)
+            ap, _ = arg(1)
+            return self.rt("vprintf", [fmt, ap]), self.INT
+        if meth == "vfprintf":
+            stream, _ = arg(0)
+            fmt, _ = arg(1)
+            ap, _ = arg(2)
+            return self.rt("vfprintf", [stream, fmt, ap]), self.INT
+        if meth == "vsprintf":
+            dst = narg(0, CP)
+            fmt, _ = arg(1)
+            ap, _ = arg(2)
+            return self.rt("vsprintf", [dst, fmt, ap]), self.INT
+        if meth == "vsnprintf":
+            dst = narg(0, CP)
+            n = narg(1, self.SIZE)
+            fmt, _ = arg(2)
+            ap, _ = arg(3)
+            return self.rt("vsnprintf", [dst, n, fmt, ap]), self.INT
+        if meth == "sscanf":
+            src_s = narg(0, CP)
+            fmt, _ = arg(1)
+            rest = [self.gen_expr(a)[0] for a in args[2:]]
+            return self.rt("sscanf", [src_s, fmt, *rest]), self.INT
+        if meth == "fgets":
+            return self.rt("fgets", [narg(0, CP), narg(1, self.INT), arg(2)[0]]), CP
+        if meth == "fputs":
+            return self.rt("fputs", [narg(0, CP), arg(1)[0]]), self.INT
+        if meth == "ungetc":
+            return self.rt("ungetc", [narg(0, self.INT), arg(1)[0]]), self.INT
+        if meth == "fflush":
+            e, _ = arg(0)
+            return self.rt("fflush", [e]), self.INT
+        if meth == "fseek":
+            return self.rt("fseek", [arg(0)[0], narg(1, self.LONG), narg(2, self.INT)]), self.INT
+        if meth == "ftell":
+            return self.rt("ftell", [arg(0)[0]]), self.LONG
+        if meth == "rewind":
+            return self.rt("rewind", [arg(0)[0]]), self.VOID
+        if meth in ("feof", "ferror"):
+            return self.rt(meth, [arg(0)[0]]), self.INT
+        if meth == "clearerr":
+            return self.rt("clearerr", [arg(0)[0]]), self.VOID
+        if meth == "perror":
+            return self.rt("perror", [narg(0, CP)]), self.VOID
+        if meth == "memchr":
+            s_e, _ = arg(0)
+            return self.rt("memchr", [s_e, narg(1, self.INT), narg(2, self.SIZE)]), VP
+        if meth == "strrchr":
+            return self.rt("strrchr", [narg(0, CP), narg(1, self.INT)]), CP
+        if meth in ("strcspn", "strspn"):
+            return self.rt(meth, [narg(0, CP), narg(1, CP)]), self.SIZE
+        if meth == "strpbrk":
+            return self.rt("strpbrk", [narg(0, CP), narg(1, CP)]), CP
+        if meth == "strncat":
+            return self.rt("strncat", [narg(0, CP), narg(1, CP), narg(2, self.SIZE)]), CP
+        if meth == "strdup":
+            return self.rt("strdup", [narg(0, CP), self.cline(node)]), CP
+        if meth == "strerror":
+            return self.rt("strerror", [narg(0, self.INT)]), CP
+        if meth in ("strtol", "strtoul", "strtoll", "strtoull"):
+            endp, _ = arg(1)
+            ret_ty = {
+                "strtol": self.LONG,
+                "strtoul": self.ULONG,
+                "strtoll": self.LLONG,
+                "strtoull": self.ULLONG,
+            }[meth]
+            return self.rt(meth, [narg(0, CP), endp, narg(2, self.INT)]), ret_ty
+        if meth == "strtod":
+            endp, _ = arg(1)
+            return self.rt("strtod", [narg(0, CP), endp]), self.DOUBLE
+        if meth == "atol":
+            return self.rt("atol", [narg(0, CP)]), self.LONG
+        if meth == "atoll":
+            return self.rt("atoll", [narg(0, CP)]), self.LLONG
+        if meth == "atof":
+            return self.rt("atof", [narg(0, CP)]), self.DOUBLE
+        if meth == "cllabs":
+            return self.rt("cllabs", [narg(0, self.LLONG)]), self.LLONG
+        if meth == "getenv":
+            return self.rt("getenv", [narg(0, CP)]), CP
+        if meth in ("isxdigit", "ispunct", "isprint", "isgraph", "iscntrl", "isblank"):
+            return self.rt(meth, [narg(0, self.INT)]), self.INT
+        if meth == "errno_loc":
+            return self.rt("errno_loc", []), self.pointer(self.INT)
+        if meth == "va_start":
+            lv = self.as_lvalue(args[0])
+            return self.store(lv, self.rt("va_start", [self.nm("__cpy_va")])), self.VOID
+        if meth == "va_copy":
+            lv = self.as_lvalue(args[0])
+            src_e, _ = arg(1)
+            return self.store(lv, self.rt("va_copy", [src_e])), self.VOID
+        if meth == "va_end":
+            lv = self.as_lvalue(args[0])
+            return self.store(lv, self.const(0)), self.VOID
+        if meth == "va_arg":
+            ap_e, _ = arg(0)
+            tag = args[1]
+            if not isinstance(tag, c_ast.Cast):
+                self.err("va_arg requires a type", node)
+            cast_ty = self.type_of(tag.to_type)
+            if cast_ty.kind != "ptr" or cast_ty.pointee is None:
+                self.err("va_arg internal type error", node)
+            target_ty = self.resolve(cast_ty.pointee)
+            val = self.rt("va_arg", [ap_e])
+            if target_ty.kind == "int":
+                val = self.convert(val, self.LLONG, target_ty, False, node)
+            elif target_ty.kind == "float":
+                if target_ty.bits == 32:
+                    val = self._np32(val)
+                else:
+                    val = ast.Call(func=self.nm("float"), args=[val], keywords=[])
+            return val, target_ty
         if meth in (
             "m_sqrt", "m_sin", "m_cos", "m_tan", "m_atan", "m_exp", "m_log",
             "m_fabs", "m_floor", "m_ceil", "m_asin", "m_acos", "m_sinh",
@@ -3955,11 +4202,11 @@ class Compiler:
         static = "static" in storage and self.func is not None
         if static:
             py = self.fresh(f"{self.func}_{name}")
-            sym = Sym(name, py, ty, "static", escaped=name in self.escapes and ty.kind in ("int", "float"))
+            sym = Sym(name, py, ty, "static", escaped=name in self.escapes and ty.kind in ("int", "float", "ptr"))
             self.scope.define_new(name, sym) if False else self.scope.table.__setitem__(name, sym)
             self.emit_static(sym, decl)
             return []
-        escaped = name in self.escapes and ty.kind in ("int", "float")
+        escaped = name in self.escapes and ty.kind in ("int", "float", "ptr")
         py = self.fresh(name)
         sym = Sym(name, py, ty, "local", escaped=escaped)
         self.scope.table[name] = sym
@@ -4021,7 +4268,7 @@ class Compiler:
                 )
             )
             return stmts
-        if sym.escaped and ty.kind == "int":
+        if sym.escaped and ty.kind in ("int", "ptr"):
             init_v = self.const(0)
             if decl.init is not None:
                 e, t = self.gen_expr(decl.init)
@@ -4154,86 +4401,22 @@ class Compiler:
     def _preamble_float(self) -> list[ast.stmt]:
         if not self.uses_float:
             return []
-        self._require_numpy()
-        self.used_py.add("_np")
-        imp = ast.Try(
-            body=[ast.Import(names=[ast.alias(name="numpy", asname="_np")])],
-            handlers=[
-                ast.ExceptHandler(
-                    type=self.nm("ImportError"),
-                    name=None,
-                    body=[
-                        ast.Raise(
-                            exc=ast.Call(
-                                func=self.nm("SystemExit"),
-                                args=[self.const("cpyast requires NumPy 2")],
-                                keywords=[],
-                            ),
-                            cause=None,
-                        )
-                    ],
-                )
-            ],
-            orelse=[],
-            finalbody=[],
-        )
-        ver = ast.Attribute(value=self.nm("_np"), attr="__version__", ctx=ast.Load())
-        major = ast.Call(
-            func=self.nm("int"),
-            args=[
-                ast.Subscript(
-                    value=ast.Call(
-                        func=ast.Attribute(value=ver, attr="split", ctx=ast.Load()),
-                        args=[self.const(".")],
-                        keywords=[],
-                    ),
-                    slice=self.const(0),
-                    ctx=ast.Load(),
-                )
-            ],
-            keywords=[],
-        )
-        check = ast.If(
-            test=ast.Compare(left=major, ops=[ast.Lt()], comparators=[self.const(2)]),
-            body=[
-                ast.Raise(
-                    exc=ast.Call(
-                        func=self.nm("SystemExit"),
-                        args=[self.const("cpyast requires NumPy 2")],
-                        keywords=[],
-                    ),
-                    cause=None,
-                )
-            ],
-            orelse=[],
-        )
-        seterr = ast.Expr(
-            value=ast.Call(
-                func=ast.Attribute(value=self.nm("_np"), attr="seterr", ctx=ast.Load()),
-                args=[],
-                keywords=[ast.keyword(arg="all", value=self.const("ignore"))],
-            )
+        self.used_py.add("_f32")
+        sel = ast.Assign(
+            targets=[self.nm("_f32", ast.Store())],
+            value=self.rt("select_f32", []),
         )
         consts: list[ast.stmt] = []
         for (rounded, spelling), name in self.f32_hoist.items():
             call: ast.expr = ast.Call(
-                func=ast.Attribute(value=self.nm("_np"), attr="float32", ctx=ast.Load()),
+                func=self.nm("_f32"),
                 args=[self._py_num(spelling)],
                 keywords=[],
             )
             if rounded:
                 call = ast.Call(func=self.nm("float"), args=[call], keywords=[])
             consts.append(ast.Assign(targets=[self.nm(name, ast.Store())], value=call))
-        return [imp, check, seterr, *consts]
-
-    def _require_numpy(self) -> None:
-        try:
-            import numpy as np
-        except ImportError as e:
-            raise CError(f"{self.file}:1:1: error: cpyast requires NumPy 2 ({e})") from e
-        major = int(str(np.__version__).split(".", 1)[0])
-        if major < 2:
-            raise CError(f"{self.file}:1:1: error: cpyast requires NumPy 2, found {np.__version__}")
+        return [sel, *consts]
 
     def _preamble_m150(self) -> ast.stmt:
         return ast.Assign(targets=[self.nm("_M150", ast.Store())], value=self.const((1 << 150) - 1))
@@ -4302,7 +4485,7 @@ class Compiler:
         existing = self.global_scope.here(name) if name else None
         if existing is None:
             py = self.fresh(name)
-            escaped = name in self.escapes and ty.kind in ("int", "float")
+            escaped = name in self.escapes and ty.kind in ("int", "float", "ptr")
             sym = Sym(name, py, ty, "global", escaped=escaped, init=decl.init, defined="extern" not in storage or decl.init is not None)
             if "extern" in storage and decl.init is None:
                 sym.defined = False
@@ -4375,6 +4558,9 @@ class Compiler:
             return
         if decl.init is not sym.init and sym.init is not None:
             return
+        if name in self._emitted_globals:
+            return
+        self._emitted_globals.add(name)
         try:
             if decl.init is not None and not isinstance(decl.init, c_ast.Constant):
                 sym.init = self.const_eval(decl.init)  # type: ignore[assignment]
@@ -4952,8 +5138,7 @@ class Compiler:
                 if self._is_void_param(p):
                     continue
                 cparams.append(p)
-        if variadic and name not in BUILTIN_FUNCS:
-            self.err("variadic functions are only the builtin printf family", decl)
+        # Variadic user functions receive extra arguments in *__cpy_va.
         if cparams and fn.param_decls and all(isinstance(p, c_ast.ID) for p in cparams):
             by = {d.name: d for d in fn.param_decls if isinstance(d, c_ast.Decl) and d.name}
             new_params: list[Ty] = []
@@ -4982,7 +5167,7 @@ class Compiler:
             pname = pnode.name or "arg"
             if self.scope.here(pname):
                 self.err(f"redefinition of parameter '{pname}'", pnode)
-            escaped = pname in self.escapes and pty.kind in ("int", "float")
+            escaped = pname in self.escapes and pty.kind in ("int", "float", "ptr")
             if escaped:
                 raw = self.fresh("_a_" + pname, "")
                 # fresh with prefix "" still adds prefix logic. force a name:
@@ -5041,7 +5226,7 @@ class Compiler:
             args=ast.arguments(
                 posonlyargs=[],
                 args=py_args,
-                vararg=None,
+                vararg=ast.arg(arg="__cpy_va") if variadic else None,
                 kwonlyargs=[],
                 kw_defaults=[],
                 kwarg=None,
@@ -5387,6 +5572,214 @@ def compile_c(
         python=_HEADER + text + "\n",
         module=mod,
         preprocessed=pre,
+        main_py=comp.main_py,
+        main_params=comp.main_params,
+        functions=comp.fn_names,
+    )
+
+
+def _rename_decl_id(node: object, new_name: str) -> None:
+    if isinstance(node, c_ast.TypeDecl):
+        node.declname = new_name
+    elif isinstance(node, (c_ast.PtrDecl, c_ast.ArrayDecl, c_ast.FuncDecl)):
+        _rename_decl_id(node.type, new_name)
+
+
+def _mangle_tu_statics(tree: c_ast.FileAST, prefix: str) -> None:
+    """Alpha-rename file-scope static functions and objects in a TU to prevent cross-TU clashes."""
+    statics: set[str] = set()
+    for ext in tree.ext:
+        if isinstance(ext, c_ast.FuncDef):
+            if "static" in (ext.decl.storage or []) and ext.decl.name:
+                statics.add(ext.decl.name)
+        elif isinstance(ext, c_ast.Decl):
+            if "static" in (ext.storage or []) and ext.name:
+                statics.add(ext.name)
+    if not statics:
+        return
+
+    def walk(node: object, scopes: list[set[str]]) -> None:
+        if node is None:
+            return
+        if isinstance(node, c_ast.ID):
+            if node.name in statics and not any(node.name in s for s in scopes):
+                node.name = prefix + node.name
+            return
+        if isinstance(node, c_ast.StructRef):
+            walk(node.name, scopes)
+            return
+        if isinstance(node, c_ast.NamedInitializer):
+            walk(node.expr, scopes)
+            return
+        if isinstance(node, (c_ast.Goto,)):
+            return
+        if isinstance(node, c_ast.Label):
+            walk(node.stmt, scopes)
+            return
+        if isinstance(node, c_ast.Compound):
+            cur: set[str] = set()
+            scopes.append(cur)
+            for item in (node.block_items or []):
+                if isinstance(item, c_ast.Decl):
+                    walk(item.init, scopes)
+                    if item.name:
+                        cur.add(item.name)
+                else:
+                    walk(item, scopes)
+            scopes.pop()
+            return
+        if isinstance(node, c_ast.For):
+            cur = set()
+            scopes.append(cur)
+            if isinstance(node.init, c_ast.DeclList):
+                for d in (node.init.decls or []):
+                    walk(d.init, scopes)
+                    if d.name:
+                        cur.add(d.name)
+            else:
+                walk(node.init, scopes)
+            walk(node.cond, scopes)
+            walk(node.next, scopes)
+            walk(node.stmt, scopes)
+            scopes.pop()
+            return
+        if isinstance(node, c_ast.Node):
+            for _, child in node.children():
+                walk(child, scopes)
+
+    for ext in tree.ext:
+        if isinstance(ext, c_ast.FuncDef):
+            if ext.decl.name in statics:
+                ext.decl.name = prefix + ext.decl.name
+                _rename_decl_id(ext.decl.type, ext.decl.name)
+            params: set[str] = set()
+            if isinstance(ext.decl.type, c_ast.FuncDecl) and ext.decl.type.args:
+                for p in (ext.decl.type.args.params or []):
+                    if isinstance(p, c_ast.Decl) and p.name:
+                        params.add(p.name)
+                    elif isinstance(p, c_ast.ID):
+                        params.add(p.name)
+            walk(ext.body, [params])
+        elif isinstance(ext, c_ast.Decl):
+            if ext.name in statics:
+                ext.name = prefix + ext.name
+                _rename_decl_id(ext.type, ext.name)
+            if ext.init is not None:
+                walk(ext.init, [])
+
+
+def make_standalone(python_src: str) -> str:
+    """Embed cpyast/rt.py into a generated Python script so it runs without PYTHONPATH."""
+    from pathlib import Path
+
+    rt_src = Path(__file__).with_name("rt.py").read_text(encoding="utf-8")
+    prelude = (
+        "# standalone bundle generated by cpyast (embedded cpyast.rt)\n"
+        "import sys as _st_sys, types as _st_types\n"
+        'if "cpyast.rt" not in _st_sys.modules:\n'
+        '    _st_mod = _st_types.ModuleType("cpyast.rt")\n'
+        f"    exec(compile({rt_src!r}, '<cpyast.rt>', 'exec'), _st_mod.__dict__)\n"
+        '    _st_sys.modules["cpyast.rt"] = _st_mod\n'
+        "del _st_sys, _st_types\n\n"
+    )
+    return prelude + python_src
+
+
+def _parse_tu(
+    source: str,
+    filename: str,
+    *,
+    mlong: int,
+    include_dirs: list[str] | None,
+    defines: list[str] | None,
+    undefs: list[str] | None,
+) -> tuple[c_ast.FileAST, str]:
+    pp = PP(mlong=mlong, includes=list(include_dirs or []))
+    for d in defines or []:
+        pp.define_cli(d)
+    for u in undefs or []:
+        pp.undef_cli(u)
+    try:
+        pre = preprocess(source, filename, pp)
+    except PreprocessError as e:
+        raise CError(str(e)) from e
+    try:
+        tree = c_parser.CParser().parse(pre, filename)
+    except c_parser.ParseError as e:
+        fixed = _insert_implicit_int(pre)
+        if fixed == pre:
+            raise CError(f"{filename}: error: {e}") from e
+        try:
+            tree = c_parser.CParser().parse(fixed, filename)
+        except c_parser.ParseError:
+            raise CError(f"{filename}: error: {e}") from e
+        pre = fixed
+    return tree, pre
+
+
+def compile_files(
+    units: list[tuple[str, str]],
+    *,
+    mlong: int = 64,
+    include_dirs: list[str] | None = None,
+    defines: list[str] | None = None,
+    undefs: list[str] | None = None,
+    trap: bool = False,
+    asan: bool = True,
+    float_eval: str = "float",
+    standalone: bool = False,
+) -> Compiled:
+    if len(units) == 1:
+        compiled = compile_c(
+            units[0][0],
+            units[0][1],
+            mlong=mlong,
+            include_dirs=include_dirs,
+            defines=defines,
+            undefs=undefs,
+            trap=trap,
+            asan=asan,
+            float_eval=float_eval,
+        )
+        if standalone:
+            compiled = Compiled(
+                python=make_standalone(compiled.python),
+                module=compiled.module,
+                preprocessed=compiled.preprocessed,
+                main_py=compiled.main_py,
+                main_params=compiled.main_params,
+                functions=compiled.functions,
+            )
+        return compiled
+    combined_ext: list = []
+    pres: list[str] = []
+    for tu_idx, (src_text, fn) in enumerate(units):
+        tree, pre = _parse_tu(
+            src_text,
+            fn,
+            mlong=mlong,
+            include_dirs=include_dirs,
+            defines=defines,
+            undefs=undefs,
+        )
+        _mangle_tu_statics(tree, f"__tu{tu_idx}_")
+        combined_ext.extend(tree.ext)
+        pres.append(pre)
+    merged = c_ast.FileAST(combined_ext)
+    comp = Compiler(mlong=mlong, trap=trap, asan=asan, float_eval=float_eval)
+    comp.file = units[0][1]
+    mod = comp.build(merged)
+    try:
+        text = ast.unparse(mod)
+    except Exception as e:
+        raise CError(f"internal: python ast unparse failed: {e}") from e
+    py = _HEADER + text + "\n"
+    if standalone:
+        py = make_standalone(py)
+    return Compiled(
+        python=py,
+        module=mod,
+        preprocessed="\n".join(pres),
         main_py=comp.main_py,
         main_params=comp.main_params,
         functions=comp.fn_names,

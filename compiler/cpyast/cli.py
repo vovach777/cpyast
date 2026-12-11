@@ -9,7 +9,7 @@ import signal
 import sys
 import traceback
 
-from cpyast.compile import CError, compile_c
+from cpyast.compile import CError, compile_c, compile_files
 from cpyast.preprocess import PP, PreprocessError, preprocess
 from cpyast.rt import RT, RTError, install
 
@@ -28,6 +28,7 @@ def _cli(argv: list[str]) -> int:
     files: list[str] = []
     out: str | None = None
     run = False
+    standalone = False
     trap = False
     asan = True
     preprocess_only = False
@@ -42,6 +43,8 @@ def _cli(argv: list[str]) -> int:
             break
         if a == "--run":
             run = True
+        elif a == "--standalone":
+            standalone = True
         elif a == "-E":
             preprocess_only = True
         elif a == "--trap":
@@ -83,33 +86,35 @@ def _cli(argv: list[str]) -> int:
         i += 1
     if not files:
         sys.stderr.write(
-            "usage: python3 cpyast.py [--run] [-E] [--trap] [--no-asan] [-mlong=32|64]\n"
+            "usage: python3 cpyast.py [--run] [--standalone] [-E] [--trap] [--no-asan] [-mlong=32|64]\n"
             "                         [--float-eval=float|double]\n"
             "                         [-D NAME[=V]] [-U NAME] [-I DIR] file.c [-o out.py] [-- args]\n"
         )
         return 2
-    chunks = []
+    units: list[tuple[str, str]] = []
     for fn in files:
         try:
-            src = open(fn, encoding="utf-8").read()
+            src_text = open(fn, encoding="utf-8").read()
         except UnicodeDecodeError:
-            src = open(fn, encoding="latin-1").read()
+            src_text = open(fn, encoding="latin-1").read()
         except OSError as e:
             sys.stderr.write(f"cpyast: {e}\n")
             return 1
-        chunks.append(src if src.endswith("\n") else src + "\n")
-    source = "\n".join(chunks)
+        units.append((src_text if src_text.endswith("\n") else src_text + "\n", fn))
     if preprocess_only:
-        pp = PP(mlong=mlong, includes=includes)
-        for d in defines:
-            pp.define_cli(d)
-        for u in undefs:
-            pp.undef_cli(u)
-        try:
-            text = preprocess(source, files[0], pp, keep_lines=False)
-        except PreprocessError as e:
-            sys.stderr.write(str(e) + "\n")
-            return 1
+        parts = []
+        for src_text, fn in units:
+            pp = PP(mlong=mlong, includes=includes)
+            for d in defines:
+                pp.define_cli(d)
+            for u in undefs:
+                pp.undef_cli(u)
+            try:
+                parts.append(preprocess(src_text, fn, pp, keep_lines=False))
+            except PreprocessError as e:
+                sys.stderr.write(str(e) + "\n")
+                return 1
+        text = "\n".join(parts)
         if out:
             with open(out, "w", encoding="utf-8") as f:
                 f.write(text)
@@ -117,9 +122,8 @@ def _cli(argv: list[str]) -> int:
             sys.stdout.write(text)
         return 0
     try:
-        compiled = compile_c(
-            source,
-            files[0],
+        compiled = compile_files(
+            units,
             mlong=mlong,
             include_dirs=includes,
             defines=defines,
@@ -127,6 +131,7 @@ def _cli(argv: list[str]) -> int:
             trap=trap,
             asan=asan,
             float_eval=float_eval,
+            standalone=standalone,
         )
     except CError as e:
         sys.stderr.write(str(e) + "\n")

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import math
 import struct
+import os
+import re
 import sys
 from functools import cmp_to_key
 
@@ -214,11 +216,14 @@ class Ptr:
 
 
 class FileObj:
-    __slots__ = ("kind", "fh")
+    __slots__ = ("kind", "fh", "eof", "err", "pushback")
 
     def __init__(self, kind: str, fh=None):
         self.kind = kind
         self.fh = fh
+        self.eof = False
+        self.err = False
+        self.pushback: list[int] = []
 
 
 class RT:
@@ -255,9 +260,13 @@ class RT:
         self.func = "main"
         self.exited: int | None = None
         self.rng = 1
+        self.cstdin = FileObj("in")
         self.stdout = FileObj("out")
         self.stderr = FileObj("err")
         self.files: list[FileObj] = []
+        self._errno_buf: Buf | None = None
+        self._env_cache: dict[str, Ptr] = {}
+        self._err_strs: dict[int, Ptr] = {}
         self._argv_strs = list(argv or ["prog"])
         self._argv_ptr: Ptr | int = 0
 
@@ -591,6 +600,40 @@ class RT:
             side = "before" if bo < 0 else "after"
             self.fail(f"out-of-bounds write {side} the block")
         buf.ptrs[bo] = v
+
+    def bf_rd(self, p: object, byte_off: int, bit_off: int, width: int, signed: int) -> int:
+        nbytes = (bit_off + width + 7) // 8
+        buf, bo = self._buf_of(p)
+        if buf.freed:
+            self.fail("use-after-free")
+        start = bo + byte_off
+        if start < 0 or start + nbytes > buf.size:
+            self.fail("out-of-bounds bitfield read")
+        raw = int.from_bytes(buf.raw[start : start + nbytes], "little")
+        val = (raw >> bit_off) & ((1 << width) - 1)
+        if signed and (val & (1 << (width - 1))):
+            val -= 1 << width
+        return val
+
+    def bf_wr(self, p: object, byte_off: int, bit_off: int, width: int, signed: int, v: int) -> int:
+        nbytes = (bit_off + width + 7) // 8
+        buf, bo = self._buf_of(p)
+        if buf.freed:
+            self.fail("use-after-free")
+        if buf.ro or self._meta(p)[1]:
+            self.fail("write to read-only memory")
+        start = bo + byte_off
+        if start < 0 or start + nbytes > buf.size:
+            self.fail("out-of-bounds bitfield write")
+        mask = ((1 << width) - 1) << bit_off
+        iv = int(v)
+        bits = iv & ((1 << width) - 1)
+        cur = int.from_bytes(buf.raw[start : start + nbytes], "little")
+        nxt = (cur & ~mask) | (bits << bit_off)
+        buf.raw[start : start + nbytes] = nxt.to_bytes(nbytes, "little")
+        if signed and (bits & (1 << (width - 1))):
+            return bits - (1 << width)
+        return bits
 
     def rd(self, p: object, i: int) -> int:
         i = int(i)
@@ -1070,6 +1113,9 @@ class RT:
             if fa != fa or fb != fb or fa == 0.0:
                 return math.nan
             return math.copysign(math.inf, fa * math.copysign(1.0, fb))
+
+    def select_f32(self, backend: str = 'auto'):
+        return select_f32(backend)
 
     def m_sqrt(self, x: object) -> float:
         return self._libm1(math.sqrt, x, "sqrt")
@@ -1594,6 +1640,21 @@ class RT:
                 return "not a pointer"
         return None
 
+    def _set_errno(self, code: int) -> None:
+        if self._errno_buf is None:
+            self._errno_buf = Buf(4, line=0, tag="errno")
+        struct.pack_into("<i", self._errno_buf.raw, 0, int(code))
+
+    def _get_errno(self) -> int:
+        if self._errno_buf is None:
+            return 0
+        return struct.unpack_from("<i", self._errno_buf.raw, 0)[0]
+
+    def errno_loc(self) -> Ptr:
+        if self._errno_buf is None:
+            self._errno_buf = Buf(4, line=0, tag="errno")
+        return Ptr(self._errno_buf, 0, "i")
+
     def fopen(self, path: object, mode: object) -> object:
         if not self._is_mem(path) or not self._is_mem(mode):
             self.fail("fopen expects strings")
@@ -1603,7 +1664,8 @@ class RT:
             m += "b"
         try:
             fh = open(p, m)
-        except OSError:
+        except OSError as exc:
+            self._set_errno(exc.errno or 2)
             return 0
         obj = FileObj("file", fh)
         self.files.append(obj)
@@ -1616,15 +1678,371 @@ class RT:
             return 0
         return -1
 
+    def fflush(self, f: object) -> int:
+        if f == 0 or f is None:
+            for fo in self.files:
+                if fo.fh is not None:
+                    try:
+                        fo.fh.flush()
+                    except OSError:
+                        pass
+            return 0
+        if isinstance(f, FileObj):
+            if f.fh is not None:
+                try:
+                    f.fh.flush()
+                except OSError as exc:
+                    f.err = True
+                    self._set_errno(exc.errno or 5)
+                    return -1
+            return 0
+        return -1
+
     def fgetc(self, f: object) -> int:
-        if isinstance(f, FileObj) and f.kind == "out":
-            return self.getchar()
-        if not isinstance(f, FileObj) or f.fh is None:
+        if not isinstance(f, FileObj):
+            self.fail("fgetc of bad FILE")
+        if f.pushback:
+            return f.pushback.pop()
+        if f.kind in ("in", "out"):
+            c = self.getchar()
+            if c < 0:
+                f.eof = True
+            return c
+        if f.fh is None:
             self.fail("fgetc of bad FILE")
         b = f.fh.read(1)
         if not b:
+            f.eof = True
             return -1
         return b[0]
+
+    def ungetc(self, c: int, f: object) -> int:
+        if not isinstance(f, FileObj):
+            self.fail("ungetc of bad FILE")
+        c = int(c)
+        if c == -1:
+            return -1
+        f.eof = False
+        b = c & 255
+        f.pushback.append(b)
+        return b
+
+    def fgets(self, s: object, size: int, f: object) -> object:
+        size = int(size)
+        if size <= 0:
+            return 0
+        out = bytearray()
+        while len(out) < size - 1:
+            c = self.fgetc(f)
+            if c < 0:
+                break
+            out.append(c)
+            if c == 10:
+                break
+        if not out:
+            return 0
+        out.append(0)
+        self.memcpy(s, self._tmp_bytes(bytes(out)), len(out))
+        return s
+
+    def fputs(self, s: object, f: object) -> int:
+        if not self._is_mem(s):
+            self.fail("fputs of non-pointer")
+        self._write(f, self._walk(s))
+        return 0
+
+    def fseek(self, f: object, offset: int, whence: int) -> int:
+        if not isinstance(f, FileObj) or f.fh is None:
+            self._set_errno(9)
+            return -1
+        f.pushback.clear()
+        f.eof = False
+        try:
+            f.fh.seek(int(offset), int(whence))
+            return 0
+        except OSError as exc:
+            f.err = True
+            self._set_errno(exc.errno or 22)
+            return -1
+
+    def ftell(self, f: object) -> int:
+        if not isinstance(f, FileObj) or f.fh is None:
+            self._set_errno(9)
+            return -1
+        try:
+            return int(f.fh.tell()) - len(f.pushback)
+        except OSError as exc:
+            f.err = True
+            self._set_errno(exc.errno or 22)
+            return -1
+
+    def rewind(self, f: object) -> int:
+        if isinstance(f, FileObj):
+            f.pushback.clear()
+            f.eof = False
+            f.err = False
+            if f.fh is not None:
+                f.fh.seek(0, 0)
+        return 0
+
+    def feof(self, f: object) -> int:
+        if not isinstance(f, FileObj):
+            return 0
+        return 1 if f.eof else 0
+
+    def ferror(self, f: object) -> int:
+        if not isinstance(f, FileObj):
+            return 0
+        return 1 if f.err else 0
+
+    def clearerr(self, f: object) -> int:
+        if isinstance(f, FileObj):
+            f.eof = False
+            f.err = False
+        return 0
+
+    def perror(self, s: object) -> int:
+        msg = os.strerror(self._get_errno()).encode("latin1", "replace")
+        if s != 0 and s is not None and self._is_mem(s):
+            prefix = self._walk(s)
+            if prefix:
+                self._write(self.stderr, prefix + b": " + msg + b"\n")
+                return 0
+        self._write(self.stderr, msg + b"\n")
+        return 0
+
+    def vprintf(self, fmt: object, ap: object) -> int:
+        args = ap[0][ap[1]:] if isinstance(ap, list) else ()
+        return self.printf(fmt, *args)
+
+    def vfprintf(self, stream: object, fmt: object, ap: object) -> int:
+        args = ap[0][ap[1]:] if isinstance(ap, list) else ()
+        return self.fprintf(stream, fmt, *args)
+
+    def vsprintf(self, dst: object, fmt: object, ap: object) -> int:
+        args = ap[0][ap[1]:] if isinstance(ap, list) else ()
+        return self.sprintf(dst, fmt, *args)
+
+    def vsnprintf(self, dst: object, n: int, fmt: object, ap: object) -> int:
+        args = ap[0][ap[1]:] if isinstance(ap, list) else ()
+        return self.snprintf(dst, n, fmt, *args)
+
+    def va_start(self, raw_args: tuple) -> list:
+        return [raw_args, 0]
+
+    def va_copy(self, src: object) -> list:
+        if not isinstance(src, list) or len(src) < 2:
+            self.fail("invalid va_list in va_copy")
+        return [src[0], src[1]]
+
+    def va_arg(self, ap: object) -> object:
+        if not isinstance(ap, list) or len(ap) < 2:
+            self.fail("invalid va_list in va_arg")
+        args, idx = ap[0], ap[1]
+        if idx >= len(args):
+            self.fail("va_arg past end of variadic arguments")
+        ap[1] = idx + 1
+        return args[idx]
+
+    def sscanf(self, src: object, fmt: object, *args: object) -> int:
+        s = self._walk(src).decode("latin1")
+        f = self._walk(fmt).decode("latin1")
+        si = 0
+        fi = 0
+        ai = 0
+        assigned = 0
+        n_s = len(s)
+        n_f = len(f)
+
+        def _store_int(dst: object, val: int, length: str, unsigned: bool) -> None:
+            if length == "hh":
+                fc = "B" if unsigned else "b"
+            elif length == "h":
+                fc = "H" if unsigned else "h"
+            elif length in ("l", "z"):
+                fc = ("I" if unsigned else "i") if self.mlong == 32 else ("Q" if unsigned else "q")
+            elif length == "ll":
+                fc = "Q" if unsigned else "q"
+            else:
+                fc = "I" if unsigned else "i"
+            bits = struct.calcsize("<" + fc) * 8
+            if unsigned:
+                val &= (1 << bits) - 1
+            else:
+                mask = (1 << bits) - 1
+                val &= mask
+                if val & (1 << (bits - 1)):
+                    val -= 1 << bits
+            buf, bo = self._pair(dst)
+            struct.pack_into("<" + fc, buf.raw, bo, val)
+
+        def _store_float(dst: object, val: float, length: str) -> None:
+            fc = "d" if length in ("l", "L") else "f"
+            buf, bo = self._pair(dst)
+            struct.pack_into("<" + fc, buf.raw, bo, float(val))
+
+        while fi < n_f:
+            ch = f[fi]
+            if ch.isspace():
+                while fi < n_f and f[fi].isspace():
+                    fi += 1
+                while si < n_s and s[si].isspace():
+                    si += 1
+                continue
+            if ch != "%":
+                if si < n_s and s[si] == ch:
+                    si += 1
+                    fi += 1
+                    continue
+                break
+            fi += 1
+            if fi < n_f and f[fi] == "%":
+                if si < n_s and s[si] == "%":
+                    si += 1
+                    fi += 1
+                    continue
+                break
+            suppress = False
+            if fi < n_f and f[fi] == "*":
+                suppress = True
+                fi += 1
+            width = 0
+            while fi < n_f and f[fi].isdigit():
+                width = width * 10 + int(f[fi])
+                fi += 1
+            length = ""
+            if fi < n_f and f[fi] in ("h", "l", "z", "L"):
+                if f[fi] == "h" and fi + 1 < n_f and f[fi + 1] == "h":
+                    length = "hh"
+                    fi += 2
+                elif f[fi] == "l" and fi + 1 < n_f and f[fi + 1] == "l":
+                    length = "ll"
+                    fi += 2
+                else:
+                    length = f[fi]
+                    fi += 1
+            if fi >= n_f:
+                break
+            spec = f[fi]
+            fi += 1
+            if spec == "n":
+                if not suppress:
+                    _store_int(args[ai], si, length, False)
+                    ai += 1
+                continue
+            if spec == "c":
+                cnt = width if width > 0 else 1
+                if si + cnt > n_s:
+                    return -1 if assigned == 0 else assigned
+                chunk = s[si : si + cnt].encode("latin1")
+                si += cnt
+                if not suppress:
+                    self.memcpy(args[ai], self._tmp_bytes(chunk), len(chunk))
+                    ai += 1
+                    assigned += 1
+                continue
+            if spec == "[":
+                neg = False
+                if fi < n_f and f[fi] == "^":
+                    neg = True
+                    fi += 1
+                cset: set[str] = set()
+                first = True
+                while fi < n_f and (first or f[fi] != "]"):
+                    first = False
+                    if fi + 2 < n_f and f[fi + 1] == "-" and f[fi + 2] != "]":
+                        for code in range(ord(f[fi]), ord(f[fi + 2]) + 1):
+                            cset.add(chr(code))
+                        fi += 3
+                    else:
+                        cset.add(f[fi])
+                        fi += 1
+                if fi < n_f and f[fi] == "]":
+                    fi += 1
+                if si >= n_s:
+                    return -1 if assigned == 0 else assigned
+                start = si
+                lim = n_s if width == 0 else min(n_s, si + width)
+                while si < lim and ((s[si] not in cset) if neg else (s[si] in cset)):
+                    si += 1
+                if si == start:
+                    break
+                if not suppress:
+                    chunk = s[start:si].encode("latin1") + b"\x00"
+                    self.memcpy(args[ai], self._tmp_bytes(chunk), len(chunk))
+                    ai += 1
+                    assigned += 1
+                continue
+            while si < n_s and s[si].isspace():
+                si += 1
+            if si >= n_s:
+                return -1 if assigned == 0 else assigned
+            lim = n_s if width == 0 else min(n_s, si + width)
+            if spec == "s":
+                start = si
+                while si < lim and not s[si].isspace():
+                    si += 1
+                if si == start:
+                    break
+                if not suppress:
+                    chunk = s[start:si].encode("latin1") + b"\x00"
+                    self.memcpy(args[ai], self._tmp_bytes(chunk), len(chunk))
+                    ai += 1
+                    assigned += 1
+                continue
+            if spec in ("d", "i", "u", "o", "x", "X"):
+                start = si
+                sign = 1
+                if si < lim and s[si] in "+-":
+                    sign = -1 if s[si] == "-" else 1
+                    si += 1
+                base = {"d": 10, "u": 10, "o": 8, "x": 16, "X": 16, "i": 0}[spec]
+                if base == 0:
+                    if si + 1 < lim and s[si] == "0" and s[si + 1] in "xX":
+                        base = 16
+                        si += 2
+                    elif si < lim and s[si] == "0":
+                        base = 8
+                    else:
+                        base = 10
+                elif base == 16 and si + 1 < lim and s[si] == "0" and s[si + 1] in "xX":
+                    si += 2
+                dstart = si
+                while si < lim:
+                    ch2 = s[si]
+                    if ch2.isdigit():
+                        dv = ord(ch2) - 48
+                    elif "a" <= ch2 <= "z":
+                        dv = ord(ch2) - 87
+                    elif "A" <= ch2 <= "Z":
+                        dv = ord(ch2) - 55
+                    else:
+                        break
+                    if dv >= base:
+                        break
+                    si += 1
+                if si == dstart:
+                    si = start
+                    break
+                val = sign * int(s[dstart:si], base)
+                if not suppress:
+                    _store_int(args[ai], val, length, spec in ("u", "o", "x", "X"))
+                    ai += 1
+                    assigned += 1
+                continue
+            if spec in ("f", "F", "e", "E", "g", "G"):
+                sub = s[si:lim]
+                m = re.match(r"[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|inf(?:inity)?|nan)", sub, re.I)
+                if not m:
+                    break
+                si += m.end()
+                if not suppress:
+                    _store_float(args[ai], float(m.group(0)), length)
+                    ai += 1
+                    assigned += 1
+                continue
+            break
+        return assigned
 
     def fputc(self, c: int, f: object) -> int:
         b = bytes([int(c) & 255])
@@ -1636,13 +2054,31 @@ class RT:
         need = size * nmemb
         if need <= 0:
             return 0
-        if not isinstance(f, FileObj) or f.fh is None:
+        if not isinstance(f, FileObj):
             self.fail("fread of bad FILE")
-        data = f.fh.read(need)
-        if not data:
+        out = bytearray()
+        while f.pushback and len(out) < need:
+            out.append(f.pushback.pop())
+        rem = need - len(out)
+        if rem > 0:
+            if f.kind in ("in", "out"):
+                for _ in range(rem):
+                    c = self.getchar()
+                    if c < 0:
+                        f.eof = True
+                        break
+                    out.append(c)
+            elif f.fh is not None:
+                data = f.fh.read(rem)
+                if len(data) < rem:
+                    f.eof = True
+                out.extend(data)
+            else:
+                self.fail("fread of bad FILE")
+        if not out:
             return 0
-        self.memcpy(ptr, self._tmp_bytes(data), len(data))
-        return len(data) // size if size else 0
+        self.memcpy(ptr, self._tmp_bytes(bytes(out)), len(out))
+        return len(out) // size if size else 0
 
     def fwrite(self, ptr: object, size: int, nmemb: int, f: object) -> int:
         size, nmemb = int(size), int(nmemb)
@@ -1714,6 +2150,244 @@ class RT:
         if 97 <= (ch & 255) <= 122:
             return ch - 32
         return ch
+
+    def isxdigit(self, c: int) -> int:
+        ch = int(c) & 255
+        return 1 if (48 <= ch <= 57 or 65 <= ch <= 70 or 97 <= ch <= 102) else 0
+
+    def isprint(self, c: int) -> int:
+        ch = int(c) & 255
+        return 1 if 32 <= ch <= 126 else 0
+
+    def isgraph(self, c: int) -> int:
+        ch = int(c) & 255
+        return 1 if 33 <= ch <= 126 else 0
+
+    def iscntrl(self, c: int) -> int:
+        ch = int(c) & 255
+        return 1 if (ch < 32 or ch == 127) else 0
+
+    def ispunct(self, c: int) -> int:
+        return 1 if self.isgraph(c) and not self.isalnum(c) else 0
+
+    def isblank(self, c: int) -> int:
+        ch = int(c) & 255
+        return 1 if ch in (32, 9) else 0
+
+    def memchr(self, s: object, c: int, n: int) -> object:
+        n = int(n)
+        if n <= 0:
+            return 0
+        buf, bo = self._pair(s)
+        if bo < 0 or bo + n > buf.size:
+            self.fail("memchr out of bounds")
+        target = int(c) & 255
+        pos = buf.raw.find(bytes([target]), bo, bo + n)
+        if pos < 0:
+            return 0
+        return Ptr(buf, pos, "B", buf.ro)
+
+    def strrchr(self, s: object, c: int) -> object:
+        data = self._walk(s)
+        target = int(c) & 255
+        if target == 0:
+            return self.padd(s, len(data), 1)
+        pos = data.rfind(bytes([target]))
+        if pos < 0:
+            return 0
+        return self.padd(s, pos, 1)
+
+    def strcspn(self, s: object, reject: object) -> int:
+        ds = self._walk(s)
+        dr = set(self._walk(reject))
+        for i, b in enumerate(ds):
+            if b in dr:
+                return i
+        return len(ds)
+
+    def strspn(self, s: object, accept: object) -> int:
+        ds = self._walk(s)
+        da = set(self._walk(accept))
+        for i, b in enumerate(ds):
+            if b not in da:
+                return i
+        return len(ds)
+
+    def strpbrk(self, s: object, accept: object) -> object:
+        ds = self._walk(s)
+        da = set(self._walk(accept))
+        for i, b in enumerate(ds):
+            if b in da:
+                return self.padd(s, i, 1)
+        return 0
+
+    def strncat(self, dst: object, src: object, n: int) -> object:
+        n = int(n)
+        d = self._walk(dst)
+        s = self._walk(src)[:n]
+        tail = s + b"\x00"
+        self.memcpy(self.padd(dst, len(d), 1), self._tmp_bytes(tail), len(tail))
+        return dst
+
+    def strdup(self, s: object, line: int = 0) -> object:
+        data = self._walk(s) + b"\x00"
+        p = self.malloc(len(data), line)
+        self.memcpy(p, self._tmp_bytes(data), len(data))
+        return p
+
+    def strerror(self, errnum: int) -> object:
+        errnum = int(errnum)
+        hit = self._err_strs.get(errnum)
+        if hit is not None:
+            return hit
+        try:
+            msg = os.strerror(errnum).encode("latin1", "replace")
+        except ValueError:
+            msg = f"Unknown error {errnum}".encode("latin1")
+        p = self.cstr(msg)
+        self._err_strs[errnum] = p
+        return p
+
+    def _strto_int(self, nptr: object, endptr: object, base: int, bits: int, signed: bool) -> int:
+        raw = self._walk(nptr).decode("latin1")
+        base = int(base)
+        i = 0
+        n = len(raw)
+        while i < n and raw[i] in " \t\n\r\v\f":
+            i += 1
+        sign = 1
+        if i < n and raw[i] in "+-":
+            sign = -1 if raw[i] == "-" else 1
+            i += 1
+        if base == 0:
+            if i + 1 < n and raw[i] == "0" and raw[i + 1] in "xX":
+                base = 16
+                i += 2
+            elif i < n and raw[i] == "0":
+                base = 8
+            else:
+                base = 10
+        elif base == 16 and i + 1 < n and raw[i] == "0" and raw[i + 1] in "xX":
+            i += 2
+        if base < 2 or base > 36:
+            self._set_errno(22)
+            if endptr != 0 and endptr is not None:
+                self.wr(endptr, 0, nptr)
+            return 0
+        dstart = i
+        val = 0
+        while i < n:
+            ch = raw[i]
+            if "0" <= ch <= "9":
+                dv = ord(ch) - 48
+            elif "a" <= ch <= "z":
+                dv = ord(ch) - 87
+            elif "A" <= ch <= "Z":
+                dv = ord(ch) - 55
+            else:
+                break
+            if dv >= base:
+                break
+            val = val * base + dv
+            i += 1
+        if i == dstart:
+            # Handle lone "0x" -> consumes "0", leaves "x"
+            if base == 16 and dstart >= 2 and raw[dstart - 1] in "xX" and raw[dstart - 2] == "0":
+                if endptr != 0 and endptr is not None:
+                    self.wr(endptr, 0, self.padd(nptr, dstart - 1, 1))
+                return 0
+            if endptr != 0 and endptr is not None:
+                self.wr(endptr, 0, nptr)
+            return 0
+        if endptr != 0 and endptr is not None:
+            self.wr(endptr, 0, self.padd(nptr, i, 1))
+        if signed:
+            lo = -(1 << (bits - 1))
+            hi = (1 << (bits - 1)) - 1
+            res = sign * val
+            if res < lo:
+                self._set_errno(34)
+                return lo
+            if res > hi:
+                self._set_errno(34)
+                return hi
+            return res
+        umax = (1 << bits) - 1
+        if val > umax:
+            self._set_errno(34)
+            return umax
+        return (-val) & umax if sign < 0 else val
+
+    def strtol(self, nptr: object, endptr: object, base: int) -> int:
+        return self._strto_int(nptr, endptr, base, self.mlong, True)
+
+    def strtoul(self, nptr: object, endptr: object, base: int) -> int:
+        return self._strto_int(nptr, endptr, base, self.mlong, False)
+
+    def strtoll(self, nptr: object, endptr: object, base: int) -> int:
+        return self._strto_int(nptr, endptr, base, 64, True)
+
+    def strtoull(self, nptr: object, endptr: object, base: int) -> int:
+        return self._strto_int(nptr, endptr, base, 64, False)
+
+    def strtod(self, nptr: object, endptr: object) -> float:
+        raw = self._walk(nptr).decode("latin1")
+        i = 0
+        n = len(raw)
+        while i < n and raw[i] in " \t\n\r\v\f":
+            i += 1
+        m = re.match(r"[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|inf(?:inity)?|nan)", raw[i:], re.I)
+        if not m:
+            if endptr != 0 and endptr is not None:
+                self.wr(endptr, 0, nptr)
+            return 0.0
+        end = i + m.end()
+        if endptr != 0 and endptr is not None:
+            self.wr(endptr, 0, self.padd(nptr, end, 1))
+        val = float(m.group(0))
+        if math.isinf(val) and not m.group(0).lower().lstrip("+-").startswith("inf"):
+            self._set_errno(34)
+        return val
+
+    def atol(self, p: object) -> int:
+        return self.strtol(p, 0, 10)
+
+    def atoll(self, p: object) -> int:
+        return self.strtoll(p, 0, 10)
+
+    def atof(self, p: object) -> float:
+        return self.strtod(p, 0)
+
+    def cllabs(self, v: int) -> int:
+        v = int(v)
+        return -v if v < 0 else v
+
+    def bsearch(self, key: object, base: object, nmemb: int, size: int, compar: object) -> object:
+        nmemb, size = int(nmemb), int(size)
+        lo, hi = 0, nmemb - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            elem = self.padd(base, mid * size, 1)
+            cmp = int(compar(key, elem))  # type: ignore[operator]
+            if cmp == 0:
+                return elem
+            if cmp < 0:
+                hi = mid - 1
+            else:
+                lo = mid + 1
+        return 0
+
+    def getenv(self, name: object) -> object:
+        k = self._walk(name).decode("latin1")
+        val = os.environ.get(k)
+        if val is None:
+            return 0
+        hit = self._env_cache.get(k)
+        if hit is not None:
+            return hit
+        p = self.cstr(val.encode("latin1", "replace"))
+        self._env_cache[k] = p
+        return p
 
     def assert_fail(self, file: object, line: int, expr: object) -> None:
         fs = self._walk(file).decode("latin1") if self._is_mem(file) else str(file)
@@ -1809,6 +2483,106 @@ class RT:
             sys.stderr.buffer.write(self.err)
         return rc
 
+
+
+_S_F32 = struct.Struct("<f")
+_F32_PACK = _S_F32.pack
+_F32_UNPACK = _S_F32.unpack
+
+
+def _f32_round(v: float) -> float:
+    try:
+        return _F32_UNPACK(_F32_PACK(v))[0]
+    except OverflowError:
+        return math.copysign(math.inf, v)
+
+
+class F32(float):
+    """Pure-Python IEEE-754 binary32 scalar fallback when NumPy is unavailable."""
+
+    def __new__(cls, v=0.0):
+        return float.__new__(cls, _f32_round(float(v)))
+
+    def __add__(self, other):
+        if isinstance(other, F32):
+            return F32(float(self) + float(other))
+        if isinstance(other, int):
+            return F32(float(self) + float(F32(other)))
+        return float(self) + other
+
+    def __radd__(self, other):
+        if isinstance(other, int):
+            return F32(float(F32(other)) + float(self))
+        return other + float(self)
+
+    def __sub__(self, other):
+        if isinstance(other, F32):
+            return F32(float(self) - float(other))
+        if isinstance(other, int):
+            return F32(float(self) - float(F32(other)))
+        return float(self) - other
+
+    def __rsub__(self, other):
+        if isinstance(other, int):
+            return F32(float(F32(other)) - float(self))
+        return other - float(self)
+
+    def __mul__(self, other):
+        if isinstance(other, F32):
+            return F32(float(self) * float(other))
+        if isinstance(other, int):
+            return F32(float(self) * float(F32(other)))
+        return float(self) * other
+
+    def __rmul__(self, other):
+        if isinstance(other, int):
+            return F32(float(F32(other)) * float(self))
+        return other * float(self)
+
+    def __truediv__(self, other):
+        if isinstance(other, F32):
+            a, b = float(self), float(other)
+            if b == 0.0:
+                if math.isnan(a) or a == 0.0:
+                    return F32(math.nan)
+                return F32(math.copysign(math.inf, a) * math.copysign(1.0, b))
+            return F32(a / b)
+        if isinstance(other, int):
+            return self / F32(other)
+        return float(self) / other
+
+    def __rtruediv__(self, other):
+        if isinstance(other, int):
+            return F32(other) / self
+        a, b = float(other), float(self)
+        if b == 0.0:
+            if math.isnan(a) or a == 0.0:
+                return math.nan
+            return math.copysign(math.inf, a) * math.copysign(1.0, b)
+        return a / b
+
+    def __neg__(self):
+        return float.__new__(F32, -float(self))
+
+    def __pos__(self):
+        return self
+
+    def __abs__(self):
+        return float.__new__(F32, abs(float(self)))
+
+
+def select_f32(backend: str = "auto"):
+    """Select float32 implementation dynamically: NumPy (v2 or v1) -> pure-Python F32."""
+    if backend == "auto":
+        backend = os.environ.get("CPYAST_FLOAT_BACKEND", "auto")
+    if backend == "struct":
+        return F32
+    try:
+        import numpy as _np
+        _np.seterr(all="ignore")
+        return _np.float32
+    except ImportError:
+        return F32
 
 def _cbrt_libm(x: float) -> float:
     """glibc cbrt for CPython 3.10, which has no math.cbrt. pow(x, 1/3) is not it."""

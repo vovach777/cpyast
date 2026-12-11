@@ -53,7 +53,10 @@ typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
 typedef unsigned long size_t;
+#endif
 typedef long ptrdiff_t;
 typedef long long intmax_t;
 typedef unsigned long long uintmax_t;
@@ -72,62 +75,116 @@ typedef unsigned long long uintmax_t;
 """
     return {
         "stdio.h": """
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
+typedef unsigned long size_t;
+#endif
 typedef struct __cpy_file FILE;
+extern FILE *stdin;
 extern FILE *stdout;
 extern FILE *stderr;
 int printf(const char *fmt, ...);
 int fprintf(FILE *stream, const char *fmt, ...);
 int sprintf(char *str, const char *fmt, ...);
 int snprintf(char *str, unsigned long size, const char *fmt, ...);
+int vprintf(const char *fmt, void *ap);
+int vfprintf(FILE *stream, const char *fmt, void *ap);
+int vsprintf(char *str, const char *fmt, void *ap);
+int vsnprintf(char *str, unsigned long size, const char *fmt, void *ap);
+int sscanf(const char *str, const char *fmt, ...);
 int puts(const char *s);
 int putchar(int c);
 int getchar(void);
 int fgetc(FILE *stream);
 int fputc(int c, FILE *stream);
+char *fgets(char *s, int size, FILE *stream);
+int fputs(const char *s, FILE *stream);
+int ungetc(int c, FILE *stream);
 FILE *fopen(const char *path, const char *mode);
 int fclose(FILE *stream);
+int fflush(FILE *stream);
+int fseek(FILE *stream, long offset, int whence);
+long ftell(FILE *stream);
+void rewind(FILE *stream);
+int feof(FILE *stream);
+int ferror(FILE *stream);
+void clearerr(FILE *stream);
+void perror(const char *s);
 unsigned long fread(void *ptr, unsigned long size, unsigned long nmemb, FILE *stream);
 unsigned long fwrite(const void *ptr, unsigned long size, unsigned long nmemb, FILE *stream);
 #define EOF (-1)
 #define NULL 0
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
 """,
         "stdlib.h": """
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
+typedef unsigned long size_t;
+#endif
 void *malloc(unsigned long size);
 void *calloc(unsigned long nmemb, unsigned long size);
 void *realloc(void *ptr, unsigned long size);
 void free(void *ptr);
 int atoi(const char *nptr);
+long atol(const char *nptr);
+long long atoll(const char *nptr);
+double atof(const char *nptr);
+long strtol(const char *nptr, char **endptr, int base);
+unsigned long strtoul(const char *nptr, char **endptr, int base);
+long long strtoll(const char *nptr, char **endptr, int base);
+unsigned long long strtoull(const char *nptr, char **endptr, int base);
+double strtod(const char *nptr, char **endptr);
 int abs(int j);
 long labs(long j);
+long long llabs(long long j);
 void exit(int status);
 void abort(void);
 int rand(void);
 void srand(unsigned int seed);
 void qsort(void *base, unsigned long nmemb, unsigned long size, int (*compar)(const void *, const void *));
+void *bsearch(const void *key, const void *base, unsigned long nmemb, unsigned long size, int (*compar)(const void *, const void *));
+char *getenv(const char *name);
 #define NULL 0
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
 """,
         "string.h": """
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
+typedef unsigned long size_t;
+#endif
 void *memcpy(void *dst, const void *src, unsigned long n);
 void *memmove(void *dst, const void *src, unsigned long n);
 void *memset(void *dst, int c, unsigned long n);
-int memcmp(const void *a, const void *b, unsigned long n);
+int memcmp(const void *a, const char *b, unsigned long n);
+void *memchr(const void *s, int c, unsigned long n);
 unsigned long strlen(const char *s);
 int strcmp(const char *a, const char *b);
 int strncmp(const char *a, const char *b, unsigned long n);
 char *strcpy(char *dst, const char *src);
 char *strncpy(char *dst, const char *src, unsigned long n);
 char *strcat(char *dst, const char *src);
+char *strncat(char *dst, const char *src, unsigned long n);
 char *strchr(const char *s, int c);
+char *strrchr(const char *s, int c);
 char *strstr(const char *h, const char *n);
+unsigned long strcspn(const char *s, const char *reject);
+unsigned long strspn(const char *s, const char *accept);
+char *strpbrk(const char *s, const char *accept);
+char *strdup(const char *s);
+char *strerror(int errnum);
 #define NULL 0
 """,
         "stdint.h": stdint,
         "inttypes.h": '#include <stdint.h>\n',
         "limits.h": lim_defs + "\n",
         "stddef.h": """
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
 typedef unsigned long size_t;
+#endif
 typedef long ptrdiff_t;
 #define NULL 0
 #define offsetof(t, m) ((size_t)&(((t *)0)->m))
@@ -144,6 +201,12 @@ int isalpha(int c);
 int isalnum(int c);
 int isupper(int c);
 int islower(int c);
+int isxdigit(int c);
+int ispunct(int c);
+int isprint(int c);
+int isgraph(int c);
+int iscntrl(int c);
+int isblank(int c);
 int tolower(int c);
 int toupper(int c);
 """,
@@ -184,5 +247,30 @@ int isinf(double x);
         "assert.h": """
 void __cpyast_assert_fail(const char *file, int line, const char *expr);
 #define assert(e) ((e) ? (void)0 : __cpyast_assert_fail(__FILE__, __LINE__, #e))
+""",
+        "errno.h": """
+int *__cpyast_errno_loc(void);
+#define errno (*__cpyast_errno_loc())
+#define EPERM 1
+#define ENOENT 2
+#define EIO 5
+#define EBADF 9
+#define ENOMEM 12
+#define EACCES 13
+#define EEXIST 17
+#define EINVAL 22
+#define EDOM 33
+#define ERANGE 34
+""",
+        "stdarg.h": """
+typedef void *va_list;
+void __cpyast_va_start(va_list ap);
+void __cpyast_va_end(va_list ap);
+void __cpyast_va_copy(va_list dst, va_list src);
+void *__cpyast_va_arg(va_list ap, void *type_tag);
+#define va_start(ap, last) __cpyast_va_start(ap)
+#define va_end(ap) __cpyast_va_end(ap)
+#define va_copy(dst, src) __cpyast_va_copy(dst, src)
+#define va_arg(ap, type) __cpyast_va_arg(ap, (type *)0)
 """,
     }
