@@ -143,6 +143,27 @@ for n in ['pp_multiline_call', 'pp_predef', 'pp_semantics', 'pp_if_char']:
     run_case(n, file=P('pp/' + n + '.c'))
 run_case('pp_include_forms', file=P('pp/pp_include_forms.c'), extra=[P('pp/pp_local.h')])
 
+# --- unsigned without the 2**150 ring (v14): mask by the type's own width ----------
+# Every observation point of a pending u32 wrap (widening, ?:, double, switch, stores, constants
+# wider than the target) and a differential fuzz over u32/u64 (fuzz_uring.py, fixed seeds).
+run_case('uring_lazy', file=P('uring/lazy.c'))
+cases[-1]['py_max'] = {'_M150': 0}
+sys.path.insert(0, PROBE)
+import fuzz_uring
+for s in range(10):
+    run_case('uring_fuzz_s%d' % s, code=fuzz_uring.program(s, 300))
+cases[-1]['py_max'] = {'_M150': 0}
+# shift count outside 0..width-1 is UB: caught by default, not only under --trap
+diag_case('uring_shift_count_u', 'shift exponent',
+          code='int main(int argc, char **argv){ unsigned u = 1; int n = 39 + argc; return (int)(u << n); }\n')
+diag_case('uring_shift_count_s', 'shift exponent',
+          code='int main(int argc, char **argv){ int s = 1; int n = 39 + argc; return s >> n; }\n')
+diag_case('uring_shift_count_neg', 'shift exponent',
+          code='int main(int argc, char **argv){ unsigned u = 8; int n = -argc; return (int)(u >> n); }\n')
+# __int128 has no 128-bit type behind it: an error, not a silent unsigned int
+diag_case('uring_int128', '__int128',
+          code='#include <stdio.h>\nint main(void){ unsigned __int128 x = 1; printf("%d\\n", (int)sizeof(x)); return 0; }\n')
+
 # --- palic89 (M1 gate): stream == gcc, standalone -o output too ----------------
 img = os.path.join(OUT, 'img')
 os.makedirs(img, exist_ok=True)
