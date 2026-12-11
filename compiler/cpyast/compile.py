@@ -1875,9 +1875,7 @@ class Compiler:
     def _as_f64(self, expr: ast.expr, ty: Ty) -> ast.expr:
         if ty.kind == "int" and not ty.signed:
             expr = self.mask_n(expr, max(ty.bits, 1))
-        if ty.kind == "float" and ty.bits >= 64:
-            return expr
-        if ty.kind == "float" and ty.bits <= 32 and self.float_eval == "double":
+        if ty.kind == "float":
             return expr
         if ty.kind == "int" and isinstance(expr, ast.Constant) and type(expr.value) is int:
             return self.const(float(expr.value))
@@ -1889,10 +1887,11 @@ class Compiler:
             expr = self.mask_n(expr, max(ty.bits, 1))
         if ty.kind == "float" and ty.bits <= 32:
             return expr
-        if isinstance(expr, ast.Constant) and type(expr.value) is int:
-            return self.nm(self._hoist_f32(str(expr.value), False))
-        if isinstance(expr, ast.Constant) and type(expr.value) is float:
-            return self.nm(self._hoist_f32(ast.unparse(expr), False))
+        if isinstance(expr, ast.Constant) and type(expr.value) in (int, float):
+            if expr.value == 0 or expr.value == 1:
+                return self.const(float(expr.value))
+            sp = str(expr.value) if type(expr.value) is int else ast.unparse(expr)
+            return self.nm(self._hoist_f32(sp, False))
         return self._np32(expr)
 
     def _np32(self, expr: ast.expr) -> ast.expr:
@@ -1905,14 +1904,12 @@ class Compiler:
 
     def _round_store_f32(self, expr: ast.expr) -> ast.expr:
         self.uses_float = True
-        if isinstance(expr, ast.Constant) and type(expr.value) is int:
-            return self.nm(self._hoist_f32(str(expr.value), self.float_eval == "double"))
-        if isinstance(expr, ast.Constant) and type(expr.value) is float:
-            return self.nm(self._hoist_f32(ast.unparse(expr), self.float_eval == "double"))
-        wrapped = self._np32(expr)
-        if self.float_eval == "double":
-            return ast.Call(func=self.nm("float"), args=[wrapped], keywords=[])
-        return wrapped
+        if isinstance(expr, ast.Constant) and type(expr.value) in (int, float):
+            if expr.value == 0 or expr.value == 1:
+                return self.const(float(expr.value))
+            sp = str(expr.value) if type(expr.value) is int else ast.unparse(expr)
+            return self.nm(self._hoist_f32(sp, False))
+        return self._np32(expr)
 
     def _hoist_f32(self, spelling: str, rounded: bool) -> str:
         key = (bool(rounded), spelling)
@@ -1976,22 +1973,22 @@ class Compiler:
         if op == "/":
             if ty.bits >= 64 or self.float_eval == "double":
                 return self.rt("fdiv", [ae, be])
-            return ast.BinOp(left=ae, op=ast.Div(), right=be)
+            self.uses_float = True
+            return ast.Call(func=self.nm("_fdiv32"), args=[ae, be], keywords=[])
         arith = self._ARITH_AST.get(op)
         if arith is None:
             self.err(f"'{op}' on float", node)
-        return ast.BinOp(left=ae, op=arith(), right=be)
+        raw = ast.BinOp(left=ae, op=arith(), right=be)
+        if ty.bits <= 32 and self.float_eval != "double":
+            return self._np32(raw)
+        return raw
 
     def _mem_float(self, expr: ast.expr, ty: Ty) -> ast.expr:
-        if ty.kind == "float" and ty.bits <= 32 and self.float_eval != "double":
-            return self._np32(expr)
         return expr
 
     def _float_zero(self, ty: Ty) -> ast.expr:
         self.uses_float = True
-        if ty.bits >= 64 or self.float_eval == "double":
-            return self.const(0.0)
-        return self.nm(self._hoist_f32("0.0", False))
+        return self.const(0.0)
 
     def as_bool(self, expr: ast.expr, ty: Ty) -> ast.expr:
         # A comparison or &&/|| is already a condition. Do not wrap it in `!= 0`.
@@ -2970,9 +2967,7 @@ class Compiler:
         if t.kind in ("ptr", "func") or self._is_agg(t):
             return e
         if t.kind == "float":
-            if t.bits >= 64 or self.float_eval == "double":
-                return e
-            return ast.Call(func=self.nm("float"), args=[e], keywords=[])
+            return e
         e, t = self.promote(e, t)
         if t.kind == "int" and not t.signed:
             return self.mask_n(e, t.bits)
@@ -4444,21 +4439,24 @@ class Compiler:
         if not self.uses_float:
             return []
         self.used_py.add("_f32")
+        self.used_py.add("_fdiv32")
         sel = ast.Assign(
             targets=[self.nm("_f32", ast.Store())],
             value=self.rt("select_f32", []),
         )
+        fdiv = ast.Assign(
+            targets=[self.nm("_fdiv32", ast.Store())],
+            value=self.rt("select_fdiv32", []),
+        )
         consts: list[ast.stmt] = []
-        for (rounded, spelling), name in self.f32_hoist.items():
+        for (_rounded, spelling), name in self.f32_hoist.items():
             call: ast.expr = ast.Call(
                 func=self.nm("_f32"),
                 args=[self._py_num(spelling)],
                 keywords=[],
             )
-            if rounded:
-                call = ast.Call(func=self.nm("float"), args=[call], keywords=[])
             consts.append(ast.Assign(targets=[self.nm(name, ast.Store())], value=call))
-        return [sel, *consts]
+        return [sel, fdiv, *consts]
 
     def _preamble_entry(self) -> ast.stmt:
         call = ast.Call(

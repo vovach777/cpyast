@@ -41,13 +41,24 @@ def test_float_backends() -> None:
     code = r"""
 #include <stdio.h>
 int main(void) {
+    float zf = 0.0f, nzf = -0.0f, pf = 1.0f, nf = -1.0f;
+    double zd = 0.0, nzd = -0.0, pd = 1.0, nd = -1.0;
     float a = 1.0f / 3.0f;
     float b = 16777216.0f + 1.0f;
-    float z = -0.0f;
-    float infp = 1.0f / 0.0f;
-    float infn = 1.0f / z;
-    float nanv = 0.0f / 0.0f;
-    printf("%.9g %.1f %.1f %.1f %d\n", (double)a, (double)b, (double)infp, (double)infn, nanv != nanv);
+    float big = 16777216.0f;
+    float *bp = &big;
+    float rpre = ++(*bp);
+    float m01 = 0.1f * 3.0f;
+    float ov1 = 3e38f * 10.0f, ov2 = -3e38f * 10.0f;
+    float f1 = pf / zf, f2 = zf / zf, f3 = nf / zf, f4 = pf / nzf;
+    double d1 = pd / zd, d2 = zd / zd, d3 = nd / zd, d4 = pd / nzd;
+    float cd = 1.0f; cd /= zf;
+    double cdd = -1.0; cdd /= zd;
+    printf("%.9g %.1f %.1f %.1f %.9f\n", (double)a, (double)b, (double)big, (double)rpre, (double)m01);
+    printf("ov: %.1f %.1f\n", (double)ov1, (double)ov2);
+    printf("fdiv: %.1f %d %.1f %.1f\n", (double)f1, f2 != f2, (double)f3, (double)f4);
+    printf("ddiv: %.1f %d %.1f %.1f\n", d1, d2 != d2, d3, d4);
+    printf("cdiv: %.1f %.1f\n", (double)cd, cdd);
     return 0;
 }
 """

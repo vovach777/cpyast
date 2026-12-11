@@ -1101,6 +1101,12 @@ class RT:
                 return math.nan
             return math.copysign(math.inf, fa * math.copysign(1.0, fb))
 
+    def f32(self, v: object) -> float:
+        return _f32_round(v)  # type: ignore[arg-type]
+
+    def select_fdiv32(self):
+        return _fdiv32
+
     def select_f32(self, backend: str = 'auto'):
         return select_f32(backend)
 
@@ -2475,101 +2481,53 @@ class RT:
 _S_F32 = struct.Struct("<f")
 _F32_PACK = _S_F32.pack
 _F32_UNPACK = _S_F32.unpack
+_F32_INF = math.inf
+_F32_NINF = -math.inf
+_F32_NAN = math.nan
+_F32_COPYSIGN = math.copysign
+_F32_SERR = struct.error
 
 
-def _f32_round(v: float) -> float:
+def _f32_round(
+    v: float,
+    _pk=_F32_PACK,
+    _up=_F32_UNPACK,
+    _O=OverflowError,
+    _E=_F32_SERR,
+    _I=_F32_INF,
+    _N=_F32_NINF,
+) -> float:
     try:
-        return _F32_UNPACK(_F32_PACK(v))[0]
-    except OverflowError:
-        return math.copysign(math.inf, v)
+        return _up(_pk(v))[0]
+    except (_O, _E):
+        return _I if v > 0 else _N
 
 
-class F32(float):
-    """Pure-Python IEEE-754 binary32 scalar fallback when NumPy is unavailable."""
-
-    def __new__(cls, v=0.0):
-        return float.__new__(cls, _f32_round(float(v)))
-
-    def __add__(self, other):
-        if isinstance(other, F32):
-            return F32(float(self) + float(other))
-        if isinstance(other, int):
-            return F32(float(self) + float(F32(other)))
-        return float(self) + other
-
-    def __radd__(self, other):
-        if isinstance(other, int):
-            return F32(float(F32(other)) + float(self))
-        return other + float(self)
-
-    def __sub__(self, other):
-        if isinstance(other, F32):
-            return F32(float(self) - float(other))
-        if isinstance(other, int):
-            return F32(float(self) - float(F32(other)))
-        return float(self) - other
-
-    def __rsub__(self, other):
-        if isinstance(other, int):
-            return F32(float(F32(other)) - float(self))
-        return other - float(self)
-
-    def __mul__(self, other):
-        if isinstance(other, F32):
-            return F32(float(self) * float(other))
-        if isinstance(other, int):
-            return F32(float(self) * float(F32(other)))
-        return float(self) * other
-
-    def __rmul__(self, other):
-        if isinstance(other, int):
-            return F32(float(F32(other)) * float(self))
-        return other * float(self)
-
-    def __truediv__(self, other):
-        if isinstance(other, F32):
-            a, b = float(self), float(other)
-            if b == 0.0:
-                if math.isnan(a) or a == 0.0:
-                    return F32(math.nan)
-                return F32(math.copysign(math.inf, a) * math.copysign(1.0, b))
-            return F32(a / b)
-        if isinstance(other, int):
-            return self / F32(other)
-        return float(self) / other
-
-    def __rtruediv__(self, other):
-        if isinstance(other, int):
-            return F32(other) / self
-        a, b = float(other), float(self)
-        if b == 0.0:
-            if math.isnan(a) or a == 0.0:
-                return math.nan
-            return math.copysign(math.inf, a) * math.copysign(1.0, b)
-        return a / b
-
-    def __neg__(self):
-        return float.__new__(F32, -float(self))
-
-    def __pos__(self):
-        return self
-
-    def __abs__(self):
-        return float.__new__(F32, abs(float(self)))
+def _fdiv32(
+    a: float,
+    b: float,
+    _pk=_F32_PACK,
+    _up=_F32_UNPACK,
+    _Z=ZeroDivisionError,
+    _O=OverflowError,
+    _E=_F32_SERR,
+    _I=_F32_INF,
+    _N=_F32_NAN,
+    _cs=_F32_COPYSIGN,
+) -> float:
+    try:
+        return _up(_pk(a / b))[0]
+    except _Z:
+        if a == 0.0 or a != a:
+            return _N
+        return _cs(_I, _cs(1.0, a) * _cs(1.0, b))
+    except (_O, _E):
+        return _cs(_I, _cs(1.0, a) * _cs(1.0, b))
 
 
 def select_f32(backend: str = "auto"):
-    """Select float32 implementation dynamically: NumPy (v2 or v1) -> pure-Python F32."""
-    if backend == "auto":
-        backend = os.environ.get("CPYAST_FLOAT_BACKEND", "auto")
-    if backend == "struct":
-        return F32
-    try:
-        import numpy as _np
-        _np.seterr(all="ignore")
-        return _np.float32
-    except ImportError:
-        return F32
+    """Return IEEE-754 binary32 rounder using stdlib struct (no NumPy dependency)."""
+    return _f32_round
 
 def _cbrt_libm(x: float) -> float:
     """glibc cbrt for CPython 3.10, which has no math.cbrt. pow(x, 1/3) is not it."""
