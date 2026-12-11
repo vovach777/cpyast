@@ -389,7 +389,17 @@ class Compiler:
         self._loop_label_names: dict[int, set[str]] = {}
         self._sw_label_names: dict[int, set[str]] = {}
         self.tmp_i = 0
-        self.used_py: set[str] = {"_LMAP", "_rt"}
+        self.used_py: set[str] = {
+            "_LMAP", "_rt", "_FTAB",
+            "_rb", "_wb", "_rB", "_wB", "_rh", "_wh", "_rH", "_wH",
+            "_ri", "_wi", "_rI", "_wI", "_rq", "_wq", "_rQ", "_wQ",
+            "_rf", "_wf", "_rF", "_wF",
+            "_H", "_ub", "_pb", "_uh", "_ph", "_uH", "_pH",
+            "_ui", "_pi", "_uI", "_pI", "_uq", "_pq", "_uQ", "_pQ",
+            "_uf", "_pf", "_uF", "_pF",
+        }
+        self.fn_hoist: dict[str, tuple[str, ast.expr]] = {}
+        self.uses_ftab = False
         self.globals_assigned: set[str] = set()
         self.escapes: set[str] = set()
         self.funcs_ast: list[ast.stmt] = []
@@ -609,10 +619,105 @@ class Compiler:
             return self.const(idx.value * k)
         return ast.BinOp(left=idx, op=ast.Mult(), right=self.const(k))
 
+    _MEM_R = {
+        "b": "_rb", "B": "_rB",
+        "h": "_rh", "H": "_rH",
+        "i": "_ri", "I": "_rI",
+        "q": "_rq", "Q": "_rQ",
+        "P": "_rQ",
+        "f": "_rf", "d": "_rF",
+    }
+    _MEM_W = {
+        "b": "_wb", "B": "_wB",
+        "h": "_wh", "H": "_wH",
+        "i": "_wi", "I": "_wI",
+        "q": "_wq", "Q": "_wQ",
+        "P": "_wQ",
+        "f": "_wf", "d": "_wF",
+    }
+
+    def _mem_fmt(self, ty: Ty) -> str:
+        ty = self.resolve(ty)
+        if ty.kind in ("ptr", "func"):
+            return "P"
+        return self.fmt(ty)
+
+    def _mem_es(self, ty: Ty) -> int:
+        ty = self.resolve(ty)
+        if ty.kind in ("ptr", "func"):
+            return 8
+        return self.sizeof(ty)
+
+    _STRUCT_U = {
+        "b": "_ub", "h": "_uh", "H": "_uH", "i": "_ui", "I": "_uI",
+        "q": "_uq", "Q": "_uQ", "P": "_uQ", "f": "_uf", "d": "_uF",
+    }
+    _STRUCT_P = {
+        "b": "_pb", "h": "_ph", "H": "_pH", "i": "_pi", "I": "_pI",
+        "q": "_pq", "Q": "_pQ", "P": "_pQ", "f": "_pf", "d": "_pF",
+    }
+
+    def _mem_rd(self, addr: ast.expr, ty: Ty) -> ast.expr:
+        fmt = self._mem_fmt(ty)
+        if not self.asan:
+            if fmt == "B":
+                return ast.Subscript(value=self.nm("_H"), slice=addr, ctx=ast.Load())
+            ufn = self._STRUCT_U[fmt]
+            return ast.Subscript(
+                value=ast.Call(func=self.nm(ufn), args=[self.nm("_H"), addr], keywords=[]),
+                slice=self.const(0),
+                ctx=ast.Load(),
+            )
+        fn = self._MEM_R[fmt]
+        return ast.Call(func=self.nm(fn), args=[addr], keywords=[])
+
+    def _mem_wr(self, addr: ast.expr, ty: Ty, value: ast.expr) -> ast.expr:
+        fn = self._MEM_W[self._mem_fmt(ty)]
+        return ast.Call(func=self.nm(fn), args=[addr, value], keywords=[])
+
+    def _mem_wr_stmt(self, addr: ast.expr, ty: Ty, value: ast.expr) -> ast.stmt:
+        fmt = self._mem_fmt(ty)
+        if not self.asan:
+            if fmt == "B":
+                return ast.Assign(
+                    targets=[ast.Subscript(value=self.nm("_H"), slice=addr, ctx=ast.Store())],
+                    value=ast.BinOp(left=value, op=ast.BitAnd(), right=self.const(255)),
+                )
+            pfn = self._STRUCT_P[fmt]
+            return ast.Expr(value=ast.Call(func=self.nm(pfn), args=[self.nm("_H"), addr, value], keywords=[]))
+        return ast.Expr(value=self._mem_wr(addr, ty, value))
+
+    def _fn_ref(self, sym: Sym) -> ast.expr:
+        self.uses_ftab = True
+        if sym.builtin in BUILTIN_FUNCS.values() or sym.name in BUILTIN_FUNCS:
+            meth = BUILTIN_FUNCS.get(sym.name) or sym.builtin
+            assert meth
+            key = f"__rt_{meth}"
+            target: ast.expr = ast.Attribute(value=self.nm("_rt"), attr=meth, ctx=ast.Load())
+        else:
+            key = sym.py
+            target = self.nm(sym.py)
+        hit = self.fn_hoist.get(key)
+        if hit is not None:
+            return self.nm(hit[0])
+        hname = f"_FN_{key}"
+        while hname in self.used_py:
+            hname = f"_FN_{key}_{len(self.used_py)}"
+        self.used_py.add(hname)
+        self.fn_hoist[key] = (hname, target)
+        return self.nm(hname)
+
     def _padd_bytes(self, base: ast.expr, nbytes: ast.expr) -> ast.expr:
         if self._is_zero(nbytes):
             return base
-        return self.rt("padd", [base, nbytes, self.const("B")])
+        if isinstance(nbytes, ast.Constant) and isinstance(nbytes.value, int):
+            if isinstance(base, ast.BinOp) and isinstance(base.op, ast.Add):
+                if isinstance(base.right, ast.Constant) and isinstance(base.right.value, int):
+                    total = base.right.value + nbytes.value
+                    if total == 0:
+                        return base.left
+                    return ast.BinOp(left=base.left, op=ast.Add(), right=self.const(total))
+        return ast.BinOp(left=base, op=ast.Add(), right=nbytes)
 
     def _field(self, ty: Ty, fname: str, node: object) -> tuple[Ty, int, tuple[int, int] | None]:
         ty = self.resolve(ty)
@@ -628,17 +733,7 @@ class Compiler:
         fty = self.resolve(fty)
         if bf is not None:
             return LV("bf", fty, base=base, index=self.const(off), bf=bf)
-        if fty.kind == "arr":
-            addr = self._padd_bytes(base, self.const(off))
-            kind, leaf = self.leaf_info(fty)
-            # Scalar and pointer arrays inside a blob are cast so a[i] stays
-            # a plain subscript. Arrays of structs stay a byte pointer.
-            if kind == "scalar":
-                addr = self.rt("cast", [addr, self.const(self.fmt(leaf))])
-            elif kind == "ptr":
-                addr = self.rt("cast", [addr, self.const("P")])
-            return LV("addr", fty, base=addr, index=self.const(0))
-        if self._is_agg(fty):
+        if fty.kind == "arr" or self._is_agg(fty):
             addr = self._padd_bytes(base, self.const(off))
             return LV("addr", fty, base=addr, index=self.const(0))
         if fty.kind in ("ptr", "func"):
@@ -665,11 +760,8 @@ class Compiler:
         assert lv.index is not None
         if lv.kind in ("byte", "pref"):
             return self._padd_bytes(lv.base, lv.index)
-        if self._is_int(lv.ty) or lv.ty.kind == "float":
-            return self.rt("padd", [lv.base, lv.index, self.const(self.fmt(lv.ty))])
-        if lv.ty.kind in ("ptr", "func"):
-            return self.rt("padd", [lv.base, lv.index, self.const("P")])
-        return self._padd_bytes(lv.base, lv.index)
+        es = self._mem_es(lv.ty)
+        return self._padd_bytes(lv.base, self._mulc(lv.index, es))
 
     def _index_lv(self, base: ast.expr, bty: Ty, idx: ast.expr, node: object) -> LV:
         if bty.kind == "arr":
@@ -682,17 +774,6 @@ class Compiler:
         if self._is_int(elem) or elem.kind == "float" or elem.kind in ("ptr", "func"):
             et = elem if elem.kind != "func" else self.pointer(elem)
             return LV("mem", et, base=base, index=idx)
-        if elem.kind == "arr":
-            kind, leaf = self.leaf_info(elem)
-            es = self.sizeof(elem)
-            if kind == "scalar":
-                step = es // max(leaf.bits // 8, 1)
-                addr = self.rt("padd", [base, self._mulc(idx, step), self.const(self.fmt(leaf))])
-            elif kind == "ptr":
-                addr = self.rt("padd", [base, self._mulc(idx, es // 8), self.const("P")])
-            else:
-                addr = self._padd_bytes(base, self._mulc(idx, es))
-            return LV("addr", elem, base=addr, index=self.const(0))
         es = self.sizeof(elem)
         return LV("addr", elem, base=self._padd_bytes(base, self._mulc(idx, es)), index=self.const(0))
 
@@ -717,18 +798,14 @@ class Compiler:
         self.err("member reference base is not a structure or union", node)
         raise AssertionError
 
-    def _byte_cell(self, base: ast.expr, off: ast.expr, ty: Ty) -> ast.expr:
-        moved = base if self._is_zero(off) else self.rt("padd", [base, off, self.const("B")])
-        return self.rt("cast", [moved, self.const(self.fmt(ty))])
-
     def _byte_load(self, base: ast.expr, off: ast.expr, ty: Ty) -> ast.expr:
-        return self._mv_load(self._byte_cell(base, off, ty), self.const(0))
+        return self._mem_rd(self._padd_bytes(base, off), ty)
 
     def _byte_store_stmts(self, base: ast.expr, off: ast.expr, ty: Ty, value: ast.expr) -> list[ast.stmt]:
-        return self._mv_store_stmts(self._byte_cell(base, off, ty), self.const(0), value)
+        return [self._mem_wr_stmt(self._padd_bytes(base, off), ty, value)]
 
     def _byte_store_expr(self, base: ast.expr, off: ast.expr, ty: Ty, value: ast.expr) -> ast.expr:
-        return self._mv_store_expr(self._byte_cell(base, off, ty), self.const(0), value)
+        return self._mem_wr(self._padd_bytes(base, off), ty, value)
 
     def _storage(self, ty: Ty) -> tuple[str, int, str]:
         """('flat'|'bytes', count, fmt) for an array or aggregate object."""
@@ -787,13 +864,6 @@ class Compiler:
 
     def _sub_addr(self, addr: ast.expr, elem: Ty, i: int, scalar_view: bool) -> tuple[ast.expr, bool]:
         elem = self.resolve(elem)
-        if scalar_view and elem.kind == "arr":
-            kind, leaf = self.leaf_info(elem)
-            if kind == "scalar":
-                step = self.sizeof(elem) // max(leaf.bits // 8, 1)
-                return self.rt("padd", [addr, self.const(i * step), self.const(self.fmt(leaf))]), True
-            if kind == "ptr":
-                return self.rt("padd", [addr, self.const(i * self.elem_leaves(elem)), self.const("P")]), True
         return self._padd_bytes(addr, self.const(i * self.sizeof(elem))), False
 
     def _init_into(self, addr: ast.expr, ty: Ty, init: c_ast.Node, scalar_view: bool, node: object) -> list[ast.stmt]:
@@ -914,14 +984,7 @@ class Compiler:
         return stmts
 
     def _field_view(self, addr: ast.expr, fty: Ty, off: int) -> tuple[ast.expr, bool]:
-        sub = self._padd_bytes(addr, self.const(off))
-        if fty.kind == "arr":
-            kind, leaf = self.leaf_info(fty)
-            if kind == "scalar":
-                return self.rt("cast", [sub, self.const(self.fmt(leaf))]), True
-            if kind == "ptr":
-                return self.rt("cast", [sub, self.const("P")]), True
-        return sub, False
+        return self._padd_bytes(addr, self.const(off)), False
 
     def _init_field_one(self, addr: ast.expr, fty: Ty, off: int, expr: c_ast.Node, node: object, bf: tuple[int, int] | None = None) -> list[ast.stmt]:
         fty = self.resolve(fty)
@@ -945,11 +1008,9 @@ class Compiler:
         e, t = self.gen_expr(expr)
         dst = fty if fty.kind != "func" else self.pointer(fty)
         val = self.convert(e, t, dst, False, expr)
-        if self._is_int(fty) or fty.kind == "float":
-            if self._is_int(fty):
-                val = self.finish_store(fty, val)
-            return self._byte_store_stmts(addr, self.const(off), fty, val)
-        return [ast.Expr(value=self.rt("pstore", [addr, self.const(off), val]))]
+        if self._is_int(fty):
+            val = self.finish_store(fty, val)
+        return self._byte_store_stmts(addr, self.const(off), dst, val)
 
     def _init_elem(
         self, addr: ast.expr, elem: Ty, i: int, expr: c_ast.Node, scalar_view: bool, node: object
@@ -972,13 +1033,9 @@ class Compiler:
         if self._is_int(elem) or elem.kind == "float":
             if self._is_int(elem):
                 val = self.finish_store(elem, val)
-            if scalar_view:
-                return self.store_stmts(LV("mem", elem, base=addr, index=self.const(i)), val)
             return self._byte_store_stmts(addr, self.const(i * self.sizeof(elem)), elem, val)
         if elem.kind in ("ptr", "func"):
-            if scalar_view:
-                return [ast.Expr(value=self.rt("wr", [addr, self.const(i), val]))]
-            return [ast.Expr(value=self.rt("pstore", [addr, self.const(i * 8), val]))]
+            return self._byte_store_stmts(addr, self.const(i * 8), dst, val)
         self.err("bad array initializer", expr)
         return []
 
@@ -1003,40 +1060,7 @@ class Compiler:
             _nm, fty, off = finfo[0], finfo[1], finfo[2]
             bf = finfo[3] if len(finfo) > 3 else None
             fty = self.resolve(fty)
-            if bf is not None:
-                stmts.extend(self._init_field_one(addr, fty, off, expr, node, bf))
-                fi += 1
-                continue
-            if isinstance(expr, c_ast.InitList) or (
-                fty.kind == "arr" and isinstance(expr, c_ast.Constant) and expr.type == "string"
-            ):
-                sub = self._padd_bytes(addr, self.const(off))
-                scalar = False
-                if fty.kind == "arr":
-                    kind, leaf = self.leaf_info(fty)
-                    if kind == "scalar":
-                        sub = self.rt("cast", [sub, self.const(self.fmt(leaf))])
-                        scalar = True
-                    elif kind == "ptr":
-                        sub = self.rt("cast", [sub, self.const("P")])
-                        scalar = True
-                stmts.extend(self._init_into(sub, fty, expr, scalar, expr))
-            elif self._is_agg(fty):
-                e, t = self.gen_expr(expr)
-                sub = self._padd_bytes(addr, self.const(off))
-                stmts.append(ast.Expr(value=self.rt("memcpy", [sub, e, self.const(self.sizeof(fty))])))
-            elif fty.kind == "arr":
-                self.err("array member needs a brace or string initializer", expr)
-            else:
-                e, t = self.gen_expr(expr)
-                dst = fty if fty.kind != "func" else self.pointer(fty)
-                val = self.convert(e, t, dst, False, expr)
-                if self._is_int(fty) or fty.kind == "float":
-                    if self._is_int(fty):
-                        val = self.finish_store(fty, val)
-                    stmts.extend(self._byte_store_stmts(addr, self.const(off), fty, val))
-                else:
-                    stmts.append(ast.Expr(value=self.rt("pstore", [addr, self.const(off), val])))
+            stmts.extend(self._init_field_one(addr, fty, off, expr, node, bf))
             fi += 1
         return stmts
 
@@ -1794,16 +1818,7 @@ class Compiler:
             return expr
         if dst.kind == "ptr":
             if src.kind == "ptr":
-                dto = self.resolve(dst.pointee) if dst.pointee else self.VOID
-                sto = self.resolve(src.pointee) if src.pointee else self.VOID
-                # Function pointers are Python callables, not memory views.
-                if dto.kind == "func" or sto.kind == "func":
-                    return expr
-                df = self._view_fmt(dto)
-                sf = self._view_fmt(sto)
-                if df == sf:
-                    return expr
-                return self.rt("cast", [expr, self.const(df)])
+                return expr
             if src.kind == "int" and isinstance(expr, ast.Constant) and expr.value == 0:
                 return self.const(0)
             self.err(f"cannot convert {src.pretty()} to {dst.pretty()}", node)
@@ -2173,11 +2188,11 @@ class Compiler:
         if sym.kind == "enum":
             return self.const(int(sym.init)), self.INT
         if sym.kind == "func" or sym.builtin in BUILTIN_FUNCS.values() or sym.name in BUILTIN_FUNCS:
-            return self.nm(sym.py), sym.ty
+            return self._fn_ref(sym), sym.ty
         if sym.escaped and sym.ty.kind in ("int", "ptr"):
-            return self.rt("rd", [self.nm(sym.py), self.const(0)]), sym.ty
+            return self._tag_load(self._mem_rd(self.nm(sym.py), sym.ty), sym.ty), sym.ty
         if sym.escaped and sym.ty.kind == "float":
-            loaded = self._mv_load(self.nm(sym.py), self.const(0))
+            loaded = self._mem_rd(self.nm(sym.py), sym.ty)
             return self._mem_float(loaded, sym.ty), sym.ty
         return self.nm(sym.py), sym.ty
 
@@ -2193,6 +2208,10 @@ class Compiler:
                 return self.const(off), self.ULONG
             if isinstance(node.expr, c_ast.UnaryOp) and node.expr.op == "*":
                 return self.gen_expr(node.expr.expr)
+            if isinstance(node.expr, c_ast.ID):
+                sym = self.lookup(node.expr.name, node.expr)
+                if sym.kind == "func" or sym.ty.kind == "func":
+                    return self._fn_ref(sym), self.pointer(sym.ty)
             lv = self.as_lvalue(node.expr)
             if lv.kind == "name":
                 self.err("internal: address of a non-escaped scalar", node)
@@ -2292,9 +2311,8 @@ class Compiler:
 
     def _ptr_move(self, ptr: ast.expr, idx: ast.expr, pointee: Ty) -> ast.expr:
         pointee = self.resolve(pointee)
-        if pointee.kind in ("struct", "union", "arr"):
-            return self.rt("padd", [ptr, self._mulc(idx, self.sizeof(pointee)), self.const("B")])
-        return self.rt("padd", [ptr, idx, self.const(self.fmt(pointee))])
+        es = 1 if pointee.kind in ("void", "func") else self.sizeof(pointee)
+        return self._padd_bytes(ptr, self._mulc(idx, es))
 
     def ptr_arith(self, op: str, ae: ast.expr, at: Ty, be: ast.expr, bt: Ty, node: object) -> tuple[ast.expr, Ty]:
         if at.kind == "arr":
@@ -2310,32 +2328,25 @@ class Compiler:
             neg = ast.UnaryOp(op=ast.USub(), operand=idx)
             return self._ptr_move(ae, neg, at.pointee), at  # type: ignore[arg-type]
         if op == "-" and at.kind == "ptr" and bt.kind == "ptr":
-            diff = self.rt("psub", [ae, be])
-            # psub divides by the view's element size. A byte view of a
-            # struct pointer still has to count elements, not bytes.
-            scale = 1
             pe = self.resolve(at.pointee) if at.pointee else self.VOID
-            if pe.kind not in ("void", "func"):
-                want = self.sizeof(pe) if pe.kind != "arr" else self.sizeof(pe)
-                view = self._view_fmt(pe)
-                got = {"b": 1, "B": 1, "h": 2, "H": 2, "i": 4, "I": 4, "q": 8, "Q": 8, "P": 8, "f": 4, "d": 8}.get(view, 1)
-                if got and want != got:
-                    scale = want // got
-            if scale != 1:
-                diff = ast.BinOp(left=diff, op=ast.FloorDiv(), right=self.const(scale))
+            es = 1 if pe.kind in ("void", "func") else self.sizeof(pe)
+            if self.asan:
+                diff: ast.expr = self.rt("psub", [ae, be, self.const(es)])
+            else:
+                diff = ast.BinOp(left=ae, op=ast.Sub(), right=be)
+                if es != 1:
+                    diff = ast.BinOp(left=diff, op=ast.FloorDiv(), right=self.const(es))
             return diff, self.LONG
         self.err("invalid pointer arithmetic", node)
         raise AssertionError
 
     def ptr_eq(self, op: str, ae: ast.expr, at: Ty, be: ast.expr, bt: Ty) -> ast.expr:
-        # Normalize nulls and pointers through peq.
-        ae = ae if at.kind == "ptr" else self.const(0)
-        be = be if bt.kind == "ptr" else be
-        # if right is integer 0, peq handles it
-        e = self.rt("peq", [ae, be])
-        if op == "!=":
-            return ast.IfExp(test=e, body=self.const(0), orelse=self.const(1))
-        return e
+        cmp_op = ast.Eq() if op == "==" else ast.NotEq()
+        return ast.IfExp(
+            test=ast.Compare(left=ae, ops=[cmp_op], comparators=[be]),
+            body=self.const(1),
+            orelse=self.const(0),
+        )
 
     def ptr_cmp(self, op: str, ae: ast.expr, at: Ty, be: ast.expr, bt: Ty, node: object) -> ast.expr:
         if at.kind == "arr":
@@ -2344,7 +2355,14 @@ class Compiler:
             bt = self.pointer(bt.pointee)  # type: ignore[arg-type]
         if at.kind != "ptr" or bt.kind != "ptr":
             self.err(f"'{op}' on {at.pretty()} and {bt.pretty()}", node)
-        return self.rt("pcmp", [self.const(op), ae, be])
+        if self.asan:
+            return self.rt("pcmp", [self.const(op), ae, be])
+        cmp_map = {"<": ast.Lt(), ">": ast.Gt(), "<=": ast.LtE(), ">=": ast.GtE()}
+        return ast.IfExp(
+            test=ast.Compare(left=ae, ops=[cmp_map[op]], comparators=[be]),
+            body=self.const(1),
+            orelse=self.const(0),
+        )
 
     def gen_shift(self, op: str, ae: ast.expr, at: Ty, be: ast.expr, bt: Ty, node: object) -> tuple[ast.expr, Ty]:
         if at.kind != "int" or bt.kind != "int":
@@ -2576,8 +2594,6 @@ class Compiler:
                 if not self._is_agg(sty):
                     self.err("member reference is not a pointer to a structure", node)
                 base = be
-                if self._view_fmt(bt.pointee) != "B":
-                    base = self.rt("cast", [base, self.const("B")])
                 fty, off, bf = self._field(sty, fname, node)
                 return self._member_lv(base, fty, off, bf)
             loc = self._struct_loc(node.name)
@@ -2586,7 +2602,7 @@ class Compiler:
         self.err("not an lvalue", node)
         raise AssertionError
 
-    def _tag_load(self, expr: ast.expr, ty: Ty) -> ast.expr:
+    def _tag_load(self, expr: ast.expr, ty: Ty, base_py: str | None = None) -> ast.expr:
         """A cell load is already in range: 'H' is 0..65535, 'b' is -128..127.
 
         A local array whose address never escapes keeps a max-abs of what was
@@ -2595,16 +2611,20 @@ class Compiler:
         if ty.kind != "int":
             return expr
         tight: int | None = None
-        if ty.signed and isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name):
-            py = expr.value.id
-            if py in self.cell_abs and self.cell_abs[py] is not None:
-                tight = self._signed_bits(self.cell_abs[py])
+        if ty.signed and base_py is not None:
+            if base_py in self.cell_abs and self.cell_abs[base_py] is not None:
+                tight = self._signed_bits(self.cell_abs[base_py])
         if ty.signed:
             self.bounded[id(expr)] = tight if tight is not None else ty.bits
         else:
             self.bounded[id(expr)] = ty.bits + 1
             self.nonneg_expr.add(id(expr))
         return expr
+
+    def _lv_mem_addr(self, lv: LV) -> ast.expr:
+        assert lv.base is not None and lv.index is not None
+        es = self._mem_es(lv.ty)
+        return self._padd_bytes(lv.base, self._mulc(lv.index, es))
 
     def load(self, lv: LV) -> ast.expr:
         if lv.kind == "name":
@@ -2617,7 +2637,7 @@ class Compiler:
             return self._lv_addr(lv)
         if lv.kind == "pref":
             assert lv.base is not None and lv.index is not None
-            return self.rt("pload", [lv.base, lv.index])
+            return self._mem_rd(self._padd_bytes(lv.base, lv.index), lv.ty)
         if lv.kind == "bf":
             assert lv.base is not None and lv.index is not None and lv.bf is not None
             bit_off, width = lv.bf
@@ -2627,46 +2647,13 @@ class Compiler:
             assert lv.base is not None and lv.index is not None
             return self._mem_float(self._tag_load(self._byte_load(lv.base, lv.index, lv.ty), lv.ty), lv.ty)
         assert lv.base is not None and lv.index is not None
-        if lv.ty.kind in ("ptr", "func", "arr", "struct", "union"):
-            if lv.ty.kind in ("arr", "struct", "union"):
-                return self._lv_addr(lv)
-            return self._mv_load(lv.base, lv.index)
-        if self._mv_ok(lv.ty):
-            return self._mem_float(self._tag_load(self._mv_load(lv.base, lv.index), lv.ty), lv.ty)
-        return self._tag_load(self.rt("rd", [lv.base, lv.index]), lv.ty)
-
-    def _mv_ok(self, ty: Ty) -> bool:
-        return ty.kind == "int" or ty.name == "_Bool" or ty.kind == "float"
-
-    def _ix(self, base: ast.expr, index: ast.expr, write: bool) -> ast.expr:
-        """Index expression. A raw memoryview wraps a negative index; a Ptr does not.
-
-        ``neg`` raises for a memoryview and returns the index for a Ptr, which
-        then checks ``o + i`` inside the object. A proven ``index >= 0`` needs
-        neither: ``p[0]`` on a pointer that has walked before the block still
-        faults in ``Ptr.__setitem__``.
-        """
-        if not self.asan or self._index_nonneg(index):
-            return index
-        return ast.IfExp(
-            test=ast.Compare(left=index, ops=[ast.GtE()], comparators=[self.const(0)]),
-            body=index,
-            orelse=self.rt("neg", [base, index, self.const(1 if write else 0)]),
-        )
-
-    def _mv_load(self, base: ast.expr, index: ast.expr) -> ast.expr:
-        """p[i]. The block is a memoryview; a moved pointer is a Ptr.
-
-        base and index run once. Sharing those nodes across the guard and the
-        subscript would rerun side effects such as p++.
-        """
-        pre, base = self._bind(base)
-        ipre, index = self._bind(index)
-        pre = pre + ipre
-        acc: ast.expr = ast.Subscript(value=base, slice=self._ix(base, index, False), ctx=ast.Load())
-        if pre:
-            return self.seq(pre + [acc])
-        return acc
+        if lv.ty.kind in ("arr", "struct", "union"):
+            return self._lv_addr(lv)
+        base_py = lv.base.id if isinstance(lv.base, ast.Name) else None
+        loaded = self._mem_rd(self._lv_mem_addr(lv), lv.ty)
+        if lv.ty.kind in ("ptr", "func"):
+            return loaded
+        return self._mem_float(self._tag_load(loaded, lv.ty, base_py=base_py), lv.ty)
 
     def _bind(self, expr: ast.expr) -> tuple[list[ast.expr], ast.expr]:
         """Evaluate expr once. Returns prefix walruses and a pure name or the expr."""
@@ -2690,10 +2677,7 @@ class Compiler:
             return self.walrus(lv.py, value)
         if lv.kind == "pref":
             assert lv.base is not None and lv.index is not None
-            if self._simple(value):
-                return self.seq([self.rt("pstore", [lv.base, lv.index, value]), value])
-            t = self.tmp()
-            return self.seq([self.walrus(t, value), self.rt("pstore", [lv.base, lv.index, self.nm(t)]), self.nm(t)])
+            return self._mem_wr(self._padd_bytes(lv.base, lv.index), lv.ty, value)
         if lv.kind == "bf":
             assert lv.base is not None and lv.index is not None and lv.bf is not None
             bit_off, width = lv.bf
@@ -2706,42 +2690,8 @@ class Compiler:
             n = self.sizeof(self.resolve(lv.ty))
             return self.rt("memcpy", [self._lv_addr(lv), value, self.const(n)])
         assert lv.base is not None and lv.index is not None
-        parts: list[ast.expr] = []
-        base, index = lv.base, lv.index
-        if not self._simple(base):
-            tb = self.tmp()
-            parts.append(self.walrus(tb, base))
-            base = self.nm(tb)
-        if not self._simple(index):
-            ti = self.tmp()
-            parts.append(self.walrus(ti, index))
-            index = self.nm(ti)
-        if self._mv_ok(lv.ty):
-            parts.append(self._mv_store_expr(base, index, value))
-        else:
-            parts.append(self.rt("wr", [base, index, value]))
-        return self.seq(parts)
-
-    def _mv_store_expr(self, base: ast.expr, index: ast.expr, value: ast.expr) -> ast.expr:
-        """Expression form. Hot stores are statements (STORE_SUBSCR)."""
-        if not self._simple(value):
-            return self.rt("wr", [base, index, value])
-        stored = ast.Subscript(
-            value=ast.Tuple(
-                elts=[
-                    ast.Call(
-                        func=ast.Attribute(value=base, attr="__setitem__", ctx=ast.Load()),
-                        args=[self._ix(base, index, True), value],
-                        keywords=[],
-                    ),
-                    value,
-                ],
-                ctx=ast.Load(),
-            ),
-            slice=self.const(-1),
-            ctx=ast.Load(),
-        )
-        return stored
+        self._note_cell(lv.base, value)
+        return self._mem_wr(self._lv_mem_addr(lv), lv.ty, value)
 
     def store_stmts(self, lv: LV, value: ast.expr) -> list[ast.stmt]:
         if self._is_int(lv.ty):
@@ -2754,7 +2704,7 @@ class Compiler:
             return [ast.Assign(targets=[self.nm(lv.py, ast.Store())], value=value)]
         if lv.kind == "pref":
             assert lv.base is not None and lv.index is not None
-            return [ast.Expr(value=self.rt("pstore", [lv.base, lv.index, value]))]
+            return [self._mem_wr_stmt(self._padd_bytes(lv.base, lv.index), lv.ty, value)]
         if lv.kind == "bf":
             assert lv.base is not None and lv.index is not None and lv.bf is not None
             bit_off, width = lv.bf
@@ -2767,29 +2717,8 @@ class Compiler:
             n = self.sizeof(self.resolve(lv.ty))
             return [ast.Expr(value=self.rt("memcpy", [self._lv_addr(lv), value, self.const(n)]))]
         assert lv.base is not None and lv.index is not None
-        if not self._mv_ok(lv.ty):
-            return [ast.Expr(value=self.rt("wr", [lv.base, lv.index, value]))]
-        return self._mv_store_stmts(lv.base, lv.index, value)
-
-    def _mv_store_stmts(self, base: ast.expr, index: ast.expr, value: ast.expr) -> list[ast.stmt]:
-        stmts: list[ast.stmt] = []
-        if not self._simple(base):
-            tb = self.tmp()
-            stmts.append(ast.Assign(targets=[self.nm(tb, ast.Store())], value=base))
-            base = self.nm(tb)
-        if not self._simple(index):
-            ti = self.tmp()
-            stmts.append(ast.Assign(targets=[self.nm(ti, ast.Store())], value=index))
-            index = self.nm(ti)
-        self._note_cell(base, value)
-        return stmts + [
-            ast.Assign(
-                targets=[
-                    ast.Subscript(value=base, slice=self._ix(base, index, True), ctx=ast.Store())
-                ],
-                value=value,
-            )
-        ]
+        self._note_cell(lv.base, value)
+        return [self._mem_wr_stmt(self._lv_mem_addr(lv), lv.ty, value)]
 
     def _note_cell(self, base: ast.expr, value: ast.expr) -> None:
         if not isinstance(base, ast.Name) or base.id not in self.cell_abs:
@@ -2927,12 +2856,13 @@ class Compiler:
                 return self.gen_builtin(meth, args, node)
             if sym.kind == "func" or sym.ty.kind == "func":
                 return self._call_func(self.nm(sym.py), sym.ty, args, node, sym.name)
-            callee: ast.expr = self.nm(sym.py)
-            cty = sym.ty
+            callee, cty = self.gen_id(node.name)
         else:
             callee, cty = self.gen_expr(node.name)
         fty = self._as_func(cty, node)
-        return self._call_func(callee, fty, args, node, None)
+        self.uses_ftab = True
+        fn_expr = ast.Subscript(value=self.nm("_FTAB"), slice=callee, ctx=ast.Load())
+        return self._call_func(fn_expr, fty, args, node, None)
 
     def _call_func(self, callee: ast.expr, fty: Ty, args: list, node: object, name: str | None) -> tuple[ast.expr, Ty]:
         assert fty.ret is not None and fty.params is not None
@@ -4368,7 +4298,7 @@ class Compiler:
                 # already registered; ignore empty
                 if not isinstance(ext, (c_ast.Decl, c_ast.FuncDef)):
                     pass
-        body = self._preamble_rt() + self._preamble_float() + [self._preamble_lmap()] + self.funcs_ast + self.inits
+        body = self._preamble_rt() + self._preamble_float() + [self._preamble_lmap()] + self.funcs_ast + self._preamble_ftab() + self.inits
         if self.main_py is not None:
             body.append(self._preamble_entry())
         if not self.funcs_ast and not self.inits:
@@ -4433,7 +4363,50 @@ class Compiler:
                     value=self.const(False),
                 )
             )
+        mem_names = [
+            "_rb", "_wb", "_rB", "_wB", "_rh", "_wh", "_rH", "_wH",
+            "_ri", "_wi", "_rI", "_wI", "_rq", "_wq", "_rQ", "_wQ",
+            "_rf", "_wf", "_rF", "_wF",
+        ]
+        got.append(
+            ast.Assign(
+                targets=[ast.Tuple(elts=[self.nm(n, ast.Store()) for n in mem_names], ctx=ast.Store())],
+                value=self.rt("mem_ops", []),
+            )
+        )
+        if not self.asan:
+            s_names = [
+                "_H", "_ub", "_pb", "_uh", "_ph", "_uH", "_pH",
+                "_ui", "_pi", "_uI", "_pI", "_uq", "_pq", "_uQ", "_pQ",
+                "_uf", "_pf", "_uF", "_pF",
+            ]
+            got.append(
+                ast.Assign(
+                    targets=[ast.Tuple(elts=[self.nm(n, ast.Store()) for n in s_names], ctx=ast.Store())],
+                    value=self.rt("struct_ops", []),
+                )
+            )
+        if self.uses_ftab:
+            got.append(
+                ast.Assign(
+                    targets=[self.nm("_FTAB", ast.Store())],
+                    value=ast.Attribute(value=self.nm("_rt"), attr="_ftab", ctx=ast.Load()),
+                )
+            )
         return got
+
+    def _preamble_ftab(self) -> list[ast.stmt]:
+        if not self.fn_hoist:
+            return []
+        stmts: list[ast.stmt] = []
+        for _key, (hname, target) in self.fn_hoist.items():
+            stmts.append(
+                ast.Assign(
+                    targets=[self.nm(hname, ast.Store())],
+                    value=self.rt("reg_fn", [target]),
+                )
+            )
+        return stmts
 
     def _preamble_float(self) -> list[ast.stmt]:
         if not self.uses_float:
