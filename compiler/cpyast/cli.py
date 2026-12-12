@@ -38,7 +38,8 @@ Optimization (default: -O0):
   -O0                       No post-passes (default)
   -O, -O1                   Hoist typed memoryviews (opt_views, --no-asan only)
   -O2                       List promotion + inlining + view hoisting (opt_list + opt_views)
-  --no-inline               Disable function inlining in -O2
+  -Os                       Size-oriented -O2 (inline only single-call & trivial bodies)
+  --no-inline               Disable function inlining in -O2 / -Os
 
 Target & memory options:
   --float-eval=float|double Floating-point evaluation precision (default: float)
@@ -86,6 +87,7 @@ def _apply_opt_passes(
     opt_level: int,
     no_inline: bool,
     static_fns: set[str] | None = None,
+    opt_size: bool = False,
 ) -> tuple[str, ast.Module | None]:
     if opt_level <= 0:
         return py_code, None
@@ -105,7 +107,7 @@ def _apply_opt_passes(
             with open(cur, encoding="utf-8") as f:
                 tree = ast.parse(f.read())
             if not no_inline:
-                tree, _ = opt_list.inline_pass(tree, static_fns=static_fns)
+                tree, _ = opt_list.inline_pass(tree, static_fns=static_fns, opt_size=opt_size)
             opt_list.promote_lists_module(tree, static_fns=static_fns)
             ast.fix_missing_locations(tree)
             with open(nxt, "w", encoding="utf-8") as f:
@@ -145,6 +147,7 @@ def _cli(argv: list[str]) -> int:
     mlong = 64
     float_eval = "float"
     opt_level = 0
+    opt_size = False
     no_inline = False
     program_args: list[str] = []
 
@@ -178,10 +181,16 @@ def _cli(argv: list[str]) -> int:
             asan = False
         elif a == "-O0":
             opt_level = 0
+            opt_size = False
         elif a in ("-O", "-O1"):
             opt_level = 1
+            opt_size = False
         elif a == "-O2":
             opt_level = 2
+            opt_size = False
+        elif a == "-Os":
+            opt_level = 2
+            opt_size = True
         elif a == "--no-inline":
             no_inline = True
         elif a == "--src":
@@ -335,7 +344,9 @@ def _cli(argv: list[str]) -> int:
     py_text = compiled.python
     py_mod = compiled.module
     if opt_level >= 1 and not asan:
-        py_text, opt_mod = _apply_opt_passes(py_text, opt_level, no_inline, static_fns=compiled.static_functions)
+        py_text, opt_mod = _apply_opt_passes(
+            py_text, opt_level, no_inline, static_fns=compiled.static_functions, opt_size=opt_size
+        )
         if opt_mod is not None:
             py_mod = opt_mod
     if compact:

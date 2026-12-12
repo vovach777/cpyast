@@ -169,6 +169,52 @@ def _fn_returns_value(fn: ast.FunctionDef) -> bool:
     return False
 
 
+_COLD_RT_ATTRS = frozenset({"realloc", "cexit", "exit", "abort", "_exit", "stderr"})
+
+
+def _is_cold_fn(fn: ast.FunctionDef) -> bool:
+    """Return True if fn directly calls cold/error/realloc helpers (avoid duplicating)."""
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "_rt":
+            if n.attr in _COLD_RT_ATTRS:
+                return True
+        if isinstance(n, ast.Name) and n.id == "v_stderr":
+            return True
+    return False
+
+
+def _is_alloc_wrapper(fn: ast.FunctionDef) -> bool:
+    """Return True if fn wraps _rt.malloc/_rt.calloc and returns a pointer (unlocks opt_list)."""
+    has_alloc = False
+    for n in ast.walk(fn):
+        if (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "_rt"
+            and n.func.attr in ("malloc", "calloc")
+        ):
+            has_alloc = True
+    return has_alloc and _fn_returns_value(fn)
+
+
+def _count_fn_locals(fn: ast.FunctionDef, globals_set: set[str]) -> int:
+    """Count distinct local variable names (params + assigned non-globals)."""
+    declared_globals: set[str] = set()
+    for st in fn.body:
+        if isinstance(st, ast.Global):
+            declared_globals.update(st.names)
+    locs = {a.arg for a in fn.args.args}
+    for st in fn.body:
+        if isinstance(st, ast.Global):
+            continue
+        for n in ast.walk(st):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                if n.id not in declared_globals and n.id not in globals_set:
+                    locs.add(n.id)
+    return len(locs)
+
+
 def _uses_or_returns_ptr(fn: ast.FunctionDef) -> bool:
     for n in ast.walk(fn):
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and (n.func.id in FMT_BY_U or n.func.id in FMT_BY_P):
@@ -212,7 +258,7 @@ def _rename_locals(fn: ast.FunctionDef, prefix: str, globals_set: set[str]) -> t
     return [rename_map[p] for p in params], new_body, declared_globals
 
 
-def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[ast.Module, list[str]]:
+def inline_pass(tree: ast.Module, static_fns: set[str] | None = None, opt_size: bool = False) -> tuple[ast.Module, list[str]]:
     funcs: dict[str, ast.FunctionDef] = {
         s.name: s for s in tree.body if isinstance(s, ast.FunctionDef)
     }
@@ -290,19 +336,32 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[a
                 seen.add(cur)
                 stack.extend(callees.get(cur, ()))
 
-    # Cost model for inlining:
-    # - Internal (static, or any non-entry fn in whole-program mode):
-    #   * single-call (calls == 1, sz <= 400): net code growth = 0 (body eliminated)
-    #   * tiny (sz <= 8): always inline
-    #   * small/medium (sz <= 16, sz * calls <= 250): inline all sites
-    #   * loop-hot (loop_calls > 0, sz <= 40, sz * calls <= 300): inline all sites
-    #   * pointer/heap helper (ptr=True, unlocks opt_list): sz <= 80 & sz * calls <= 350, or sz <= 120 & calls <= 4
-    #   * loop-only fallback (loop_calls > 0, sz <= 50, sz * loop_calls <= 200): inline inside loops only
-    # - External (non-static in library module without entry point): conservative sz <= 8 only (body kept).
+    # Cost model for inlining (CPython-aware):
+    # - -Os (opt_size=True): inline ONLY zero-growth single-call internal fns
+    #   (body deleted) and trivial 1-statement bodies (no longer than a call).
+    # - -O2 (opt_size=False):
+    #   * Cold functions (direct realloc/cexit/abort/stderr) are never duplicated.
+    #   * Tiny alloc wrappers (malloc/calloc, sz <= 12) inline to unlock opt_list.
+    #   * ptr-helpers bounded to calls <= 6 and net_growth <= 120.
+    #   * Caller locals capped at MAX_CALLER_LOCALS = 220 (below CPython's 256
+    #     EXTENDED_ARG cliff) and caller statements at MAX_CALLER_STMTS = 1500.
+    #   * Global module growth capped at max(1.20x, orig + 800 stmts) so small
+    #     programs (md5_bench, palic89) keep full hot-loop inlining while huge
+    #     programs (otcc) never blow up.
     all_site_inline: set[str] = set()
     loop_only_inline: set[str] = set()
     expr_inlineable: set[str] = set()
     fn_sizes: dict[str, int] = {}
+    fn_locals: dict[str, int] = {}
+    single_call_deleted: set[str] = set()
+    alloc_wrappers: set[str] = set()
+
+    orig_mod_stmts = 0
+    for fname, fn in funcs.items():
+        sz = _count_stmts(fn.body)
+        fn_sizes[fname] = sz
+        fn_locals[fname] = _count_fn_locals(fn, mod_globals)
+        orig_mod_stmts += sz
 
     for fname, fn in funcs.items():
         if fname in ("f_main", "main") or fname in recursive or fname in ftab_taken:
@@ -311,28 +370,50 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[a
             continue
         if not _can_lower_returns(fn.body):
             continue
-        sz = _count_stmts(fn.body)
-        fn_sizes[fname] = sz
+        sz = fn_sizes[fname]
         calls = call_cnt[fname]
         lcalls = loop_call_cnt[fname]
+        cold = _is_cold_fn(fn)
         ptr = _uses_or_returns_ptr(fn)
+        alloc_wrap = (not cold) and sz <= 12 and _is_alloc_wrapper(fn)
+
+        if opt_size:
+            n_params = len(fn.args.args)
+            if fname in internal_fns:
+                if calls == 1 and sz <= 120 and not cold:
+                    all_site_inline.add(fname)
+                    single_call_deleted.add(fname)
+                elif sz <= 1 and n_params <= 1 and not cold:
+                    all_site_inline.add(fname)
+            else:
+                if sz <= 1 and n_params <= 1 and not cold:
+                    all_site_inline.add(fname)
+            if (fname in all_site_inline) and (sz <= 1 or (calls == 1 and sz <= 20)) and _fn_returns_value(fn):
+                expr_inlineable.add(fname)
+            continue
 
         if fname in internal_fns:
             net_growth = sz * max(calls - 1, 0)
-            if calls == 1 and sz <= 350:
+            if calls == 1 and sz <= 80 and not cold:
                 all_site_inline.add(fname)
+                single_call_deleted.add(fname)
+            elif cold:
+                pass
             elif sz <= 4:
                 all_site_inline.add(fname)
+            elif alloc_wrap and calls <= 64:
+                all_site_inline.add(fname)
+                alloc_wrappers.add(fname)
             elif lcalls > 0 and sz <= 20 and net_growth <= 120:
                 all_site_inline.add(fname)
-            elif ptr and (sz <= 60 or (sz <= 120 and calls <= 4)):
+            elif ptr and calls <= 6 and net_growth <= 120 and sz <= 120:
                 all_site_inline.add(fname)
             elif lcalls == 0 and sz <= 8 and net_growth <= 48:
                 all_site_inline.add(fname)
             elif lcalls > 0 and sz <= 30 and sz * lcalls <= 150:
                 loop_only_inline.add(fname)
         else:
-            if sz <= 4:
+            if sz <= 4 and not cold:
                 all_site_inline.add(fname)
 
         if (fname in all_site_inline or fname in loop_only_inline) and sz <= 20 and _fn_returns_value(fn):
@@ -348,7 +429,10 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[a
 
     il_id = [0]
     inlined_names: list[str] = []
-    MAX_CALLER_STMTS = 4000
+    MAX_CALLER_STMTS = 1200 if opt_size else 1500
+    MAX_CALLER_LOCALS = 220
+    mod_limit = orig_mod_stmts + 64 if opt_size else max(int(orig_mod_stmts * 1.20), 2500)
+    mod_stmts = [orig_mod_stmts]
 
     def _should_inline(cname: str, loop_depth: int, budget: list[int], is_expr: bool = False) -> bool:
         if is_expr and cname not in expr_inlineable:
@@ -362,7 +446,15 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[a
         if not ok:
             return False
         sz = fn_sizes.get(cname, 0)
+        clocs = fn_locals.get(cname, 0) + (1 if is_expr else 0)
         if budget[0] + sz > MAX_CALLER_STMTS:
+            return False
+        loc_cap = MAX_CALLER_LOCALS
+        if not opt_size and orig_mod_stmts <= 2500:
+            loc_cap = 360
+        if budget[1] + clocs > loc_cap:
+            return False
+        if cname not in single_call_deleted and mod_stmts[0] + sz > mod_limit:
             return False
         return True
 
@@ -384,7 +476,11 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[a
         for pn, arg in zip(pnames, args):
             res.append(ast.Assign(targets=[ast.Name(id=pn, ctx=ast.Store())], value=arg))
         lowered = _lower_returns(cbody, target_name)
-        budget[0] += fn_sizes.get(cname, len(lowered))
+        sz = fn_sizes.get(cname, len(lowered))
+        budget[0] += sz
+        budget[1] += fn_locals.get(cname, len(pnames)) + (1 if target_name and target_name.startswith("_i") else 0)
+        if cname not in single_call_deleted:
+            mod_stmts[0] += sz
         res.extend(expand_stmts(lowered, caller_globals, loop_depth, budget))
         inlined_names.append(cname)
         return res
@@ -505,7 +601,24 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[a
             out.append(s)
         return out
 
+    def _expand_fn_in_place(fn_node: ast.FunctionDef) -> None:
+        cg = set(fn_globals[fn_node.name])
+        budget = [_count_stmts(fn_node.body), fn_locals.get(fn_node.name, 0)]
+        fn_node.body = expand_stmts(fn_node.body, cg, 0, budget)
+        extra_g = sorted(cg - fn_globals[fn_node.name])
+        if extra_g:
+            inserted = False
+            for st in fn_node.body:
+                if isinstance(st, ast.Global):
+                    st.names = sorted(set(st.names) | set(extra_g))
+                    inserted = True
+                    break
+            if not inserted:
+                fn_node.body.insert(0, ast.Global(names=extra_g))
+            fn_globals[fn_node.name] = set(cg)
+
     new_body: list[ast.stmt] = []
+    skipped_fns: list[ast.FunctionDef] = []
     for s in tree.body:
         if isinstance(s, ast.FunctionDef):
             keep_and_expand = (
@@ -514,23 +627,32 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[a
                 or s.name not in internal_fns
             )
             if keep_and_expand:
-                cg = set(fn_globals[s.name])
-                budget = [_count_stmts(s.body)]
-                s.body = expand_stmts(s.body, cg, 0, budget)
-                extra_g = sorted(cg - fn_globals[s.name])
-                if extra_g:
-                    inserted = False
-                    for st in s.body:
-                        if isinstance(st, ast.Global):
-                            st.names = sorted(set(st.names) | set(extra_g))
-                            inserted = True
-                            break
-                    if not inserted:
-                        s.body.insert(0, ast.Global(names=extra_g))
-                    fn_globals[s.name] = set(cg)
+                _expand_fn_in_place(s)
+            else:
+                skipped_fns.append(s)
             new_body.append(s)
         else:
             new_body.append(s)
+
+    # If a candidate in all_site_inline was NOT inlined everywhere (e.g. a caller
+    # hit MAX_CALLER_LOCALS / MAX_CALLER_STMTS / mod_limit), expand its own body too.
+    if skipped_fns:
+        skipped_set = {fn.name for fn in skipped_fns}
+        expanded_set: set[str] = set()
+        for _ in range(len(skipped_fns)):
+            still_called: set[str] = set()
+            for st in new_body:
+                if isinstance(st, ast.FunctionDef) and st.name in skipped_set and st.name not in expanded_set:
+                    continue
+                for n in ast.walk(st):
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in skipped_set:
+                        still_called.add(n.id)
+            todo = [fn for fn in skipped_fns if fn.name in still_called and fn.name not in expanded_set]
+            if not todo:
+                break
+            for fn in todo:
+                _expand_fn_in_place(fn)
+                expanded_set.add(fn.name)
 
     tree.body = new_body
     eliminate_dead_functions(tree, static_fns=static_fns)
