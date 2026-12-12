@@ -1,8 +1,9 @@
 """Shared process runtime. Registered as sys.modules['cpyast_rt'].
 
 Unified flat ABI (triplet: any-cpython-any-f64):
-- --no-asan: pointers are 64-bit int byte offsets into a flat HEAP (mmap/bytearray),
-  NULL == 0, direct typed load/store via struct_ops() / mem_ops().
+- --no-asan: pointers are 64-bit int byte offsets into a flat bytearray HEAP
+  (exact-growth via extend(bytes(d)), 42-view type x shift registry on little-endian),
+  NULL == 0, direct typed load/store via struct_ops() / view_ops() / mem_ops().
 - --asan: pointers are tagged 64-bit ints (bid << 40) | ((off + 2^39) & 0xffffffffff)
   (24-bit bid / 40-bit signed offset), NULL == 0, per-block bytearray with bounds/UAF/RO/leak checks.
 - Function pointers are int indices into _ftab (0 == NULL).
@@ -12,7 +13,6 @@ Unified flat ABI (triplet: any-cpython-any-f64):
 from __future__ import annotations
 
 import math
-import mmap
 import struct
 import os
 import re
@@ -24,7 +24,14 @@ _LIBM_CBRT = None
 _SHIFT = 40
 _BIAS = 1 << (_SHIFT - 1)
 _OMASK = (1 << _SHIFT) - 1
-_HEAP_INIT = 1 << 20
+_HEAP_INIT = 16
+_VIEW_SPECS = (
+    ("B", 1), ("b", 1),
+    ("H", 2), ("h", 2),
+    ("I", 4), ("i", 4), ("f", 4),
+    ("Q", 8), ("q", 8), ("d", 8),
+)
+_VIEW_WRITE_FMTS = ("B", "H", "I", "Q", "f", "d")
 
 FMTSZ = {
     "b": 1,
@@ -110,12 +117,11 @@ class RT:
         asan: bool = True,
         mlong: int = 64,
     ) -> None:
-        old_heap = getattr(self, "HEAP", None)
-        if isinstance(old_heap, mmap.mmap):
-            try:
-                old_heap.close()
-            except Exception:
-                pass
+        if hasattr(self, "_view_casts"):
+            self._release_views()
+        if hasattr(self, "_bbase"):
+            for bid in range(1, len(self._bbase)):
+                self._release_blk_views(bid)
         self.stdin = stdin
         self.ip = 0
         self._stdin_stream = None
@@ -126,12 +132,17 @@ class RT:
         self.trap = trap
         self.asan = asan
         self.mlong = 32 if mlong == 32 else 64
-        # Flat heap (--no-asan)
-        self.HEAP: mmap.mmap | bytearray | None = None
+        # Flat heap (--no-asan): pure bytearray + shared 42-view registry (little-endian)
+        self.HEAP: bytearray | None = None
         self._hcap = 0
         self._hpos = 16
         self._free_bins: dict[int, list[int]] = {}
         self._alloc_sz: dict[int, int] = {}
+        self._views_enabled: bool = sys.byteorder == "little"
+        self._view_base: memoryview | None = None
+        self._view_slices: list[memoryview] = []
+        self._view_casts: list[memoryview] = []
+        self.views: dict[str, list[memoryview]] = {f: [] for f, _ in _VIEW_SPECS}
         if not asan:
             self._init_heap()
         # Tagged-block heap (--asan): bid 0 is NULL
@@ -140,6 +151,12 @@ class RT:
         self._blen: list[int] = [0]
         self._bkind: list[int] = [0]
         self._bline: list[int] = [0]
+        self._bbase: list[memoryview | None] = [None]
+        self._bslices: list[list[memoryview] | None] = [None]
+        self._bcasts: list[list[memoryview] | None] = [None]
+        self._bviews: list[dict[tuple[str, int], memoryview] | None] = [None]
+        self._bv_r: dict[str, list[memoryview | None]] = {f: [None] for f, _ in _VIEW_SPECS}
+        self._bv_w: dict[str, list[memoryview | None]] = {f: [None] for f in _VIEW_WRITE_FMTS}
         self._live: set[int] = set()
         # Function pointer table: 0 is NULL
         self._ftab: list[object] = [None]
@@ -169,29 +186,111 @@ class RT:
         self._argv_strs = list(argv or ["prog"])
         self._argv_ptr: int = 0
 
+    def _release_views(self) -> None:
+        for mv in self._view_casts:
+            mv.release()
+        self._view_casts.clear()
+        for mv in self._view_slices:
+            mv.release()
+        self._view_slices.clear()
+        if self._view_base is not None:
+            self._view_base.release()
+            self._view_base = None
+
+    def _build_views(self) -> None:
+        if not self._views_enabled or self.HEAP is None:
+            return
+        base = memoryview(self.HEAP)
+        self._view_base = base
+        n = len(self.HEAP)
+        slices = self._view_slices
+        casts = self._view_casts
+        views = self.views
+        for f, sz in _VIEW_SPECS:
+            lst = views[f]
+            lst.clear()
+            for k in range(sz):
+                end = k + ((n - k) // sz) * sz
+                sl = base[k:end]
+                slices.append(sl)
+                cv = sl.cast(f)
+                casts.append(cv)
+                lst.append(cv)
+
+    def _release_blk_views(self, bid: int) -> None:
+        casts = self._bcasts[bid]
+        if casts is not None:
+            for mv in casts:
+                mv.release()
+            self._bcasts[bid] = None
+        slices = self._bslices[bid]
+        if slices is not None:
+            for mv in slices:
+                mv.release()
+            self._bslices[bid] = None
+        base = self._bbase[bid]
+        if base is not None:
+            base.release()
+            self._bbase[bid] = None
+        self._bviews[bid] = None
+
+    def _get_blk_view(self, bid: int, fmt: str, shift: int, write: bool) -> memoryview:
+        blk = self._blk[bid]
+        if blk is None:
+            self.fail("use-after-free")
+        ro = self._bkind[bid] == 4
+        if write and ro:
+            self.fail("write to read-only memory")
+        cache = self._bviews[bid]
+        assert cache is not None
+        key = (fmt, shift)
+        mv = cache.get(key)
+        if mv is None:
+            base = self._bbase[bid]
+            if base is None:
+                base = memoryview(blk)
+                self._bbase[bid] = base
+            blen = self._blen[bid]
+            sz = FMTSZ[fmt]
+            end = shift + ((blen - shift) // sz) * sz if shift < blen else shift
+            sl = base[shift:end]
+            self._bslices[bid].append(sl)  # type: ignore[union-attr]
+            mv = sl.cast(fmt)
+            self._bcasts[bid].append(mv)  # type: ignore[union-attr]
+            cache[key] = mv
+            if shift == 0:
+                self._bv_r[fmt][bid] = mv
+                if not ro and fmt in self._bv_w:
+                    self._bv_w[fmt][bid] = mv
+        return mv
+
     def _init_heap(self) -> None:
         if self.HEAP is not None:
             return
-        try:
-            self.HEAP = mmap.mmap(-1, _HEAP_INIT, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-        except Exception:
-            self.HEAP = bytearray(_HEAP_INIT)
+        self.HEAP = bytearray(_HEAP_INIT)
         self._hcap = _HEAP_INIT
         self._hpos = 16
+        self._build_views()
 
     def _grow(self, need: int) -> None:
         if self.HEAP is None:
             self._init_heap()
         if need <= self._hcap:
             return
-        new_cap = self._hcap
-        while new_cap < need:
-            new_cap *= 2
-        if isinstance(self.HEAP, mmap.mmap):
-            self.HEAP.resize(new_cap)
-        else:
-            self.HEAP.extend(bytes(new_cap - self._hcap))
-        self._hcap = new_cap
+        d = need - self._hcap
+        self._release_views()
+        self.HEAP.extend(bytes(d))
+        self._hcap = need
+        self._build_views()
+
+    def view_ops(self) -> tuple | None:
+        """Return (Vb, VB, Vh, VH, Vi, VI, Vq, VQ, Vf, Vd) lists updated in-place on _grow,
+        or None on big-endian hosts."""
+        if not self._views_enabled:
+            return None
+        self._init_heap()
+        v = self.views
+        return (v["b"], v["B"], v["h"], v["H"], v["i"], v["I"], v["q"], v["Q"], v["f"], v["d"])
 
     def reg_fn(self, fn: object) -> int:
         fid = self._fmap.get(fn)
@@ -319,6 +418,133 @@ class RT:
         fail = self.fail
         BIAS = _BIAS
         OMASK = _OMASK
+        get_view = self._get_blk_view
+        BV_R = self._bv_r
+        BV_W = self._bv_w
+
+        if self._views_enabled:
+            def _mk_vr(fmt: str, sz: int, sh_bits: int):
+                amask = sz - 1
+                bv = BV_R[fmt]
+
+                def _r(a: int):
+                    bid = a >> _SHIFT
+                    off = (a & OMASK) - BIAS
+                    if bid <= 0 or off < 0:
+                        if bid <= 0 or bid >= len(BLK):
+                            fail("null pointer dereference" if a == 0 else "not a pointer")
+                        if BLK[bid] is None:
+                            fail("use-after-free")
+                        fail("out-of-bounds read before the block")
+                    k = off & amask
+                    if k == 0:
+                        try:
+                            return bv[bid][off >> sh_bits]  # type: ignore[index]
+                        except ValueError:
+                            fail("use-after-free")
+                        except IndexError:
+                            if bid >= len(BLK):
+                                fail("not a pointer")
+                            fail("out-of-bounds read after the block")
+                        except TypeError:
+                            pass
+                    if bid >= len(BLK):
+                        fail("not a pointer")
+                    mv = get_view(bid, fmt, k, False)
+                    try:
+                        return mv[off >> sh_bits]
+                    except IndexError:
+                        fail("out-of-bounds read after the block")
+                return _r
+
+            def _mk_vw_int(wfmt: str, sz: int, sh_bits: int, vmask: int):
+                amask = sz - 1
+                bvw = BV_W[wfmt]
+
+                def _w(a: int, v: int):
+                    bid = a >> _SHIFT
+                    off = (a & OMASK) - BIAS
+                    if bid <= 0 or off < 0:
+                        if bid <= 0 or bid >= len(BLK):
+                            fail("null pointer dereference" if a == 0 else "not a pointer")
+                        if BLK[bid] is None:
+                            fail("use-after-free")
+                        if BKIND[bid] == 4:
+                            fail("write to read-only memory")
+                        fail("out-of-bounds write before the block")
+                    k = off & amask
+                    if k == 0:
+                        try:
+                            bvw[bid][off >> sh_bits] = v & vmask  # type: ignore[index]
+                            return v
+                        except ValueError:
+                            fail("use-after-free")
+                        except IndexError:
+                            if bid >= len(BLK):
+                                fail("not a pointer")
+                            fail("out-of-bounds write after the block")
+                        except TypeError:
+                            pass
+                    if bid >= len(BLK):
+                        fail("not a pointer")
+                    mv = get_view(bid, wfmt, k, True)
+                    try:
+                        mv[off >> sh_bits] = v & vmask
+                    except IndexError:
+                        fail("out-of-bounds write after the block")
+                    return v
+                return _w
+
+            def _mk_vw_flt(wfmt: str, sz: int, sh_bits: int):
+                amask = sz - 1
+                bvw = BV_W[wfmt]
+
+                def _w(a: int, v: float):
+                    bid = a >> _SHIFT
+                    off = (a & OMASK) - BIAS
+                    if bid <= 0 or off < 0:
+                        if bid <= 0 or bid >= len(BLK):
+                            fail("null pointer dereference" if a == 0 else "not a pointer")
+                        if BLK[bid] is None:
+                            fail("use-after-free")
+                        if BKIND[bid] == 4:
+                            fail("write to read-only memory")
+                        fail("out-of-bounds write before the block")
+                    k = off & amask
+                    if k == 0:
+                        try:
+                            bvw[bid][off >> sh_bits] = v  # type: ignore[index]
+                            return v
+                        except ValueError:
+                            fail("use-after-free")
+                        except IndexError:
+                            if bid >= len(BLK):
+                                fail("not a pointer")
+                            fail("out-of-bounds write after the block")
+                        except TypeError:
+                            pass
+                    if bid >= len(BLK):
+                        fail("not a pointer")
+                    mv = get_view(bid, wfmt, k, True)
+                    try:
+                        mv[off >> sh_bits] = v
+                    except IndexError:
+                        fail("out-of-bounds write after the block")
+                    return v
+                return _w
+
+            return (
+                _mk_vr("b", 1, 0), _mk_vw_int("B", 1, 0, 0xFF),
+                _mk_vr("B", 1, 0), _mk_vw_int("B", 1, 0, 0xFF),
+                _mk_vr("h", 2, 1), _mk_vw_int("H", 2, 1, 0xFFFF),
+                _mk_vr("H", 2, 1), _mk_vw_int("H", 2, 1, 0xFFFF),
+                _mk_vr("i", 4, 2), _mk_vw_int("I", 4, 2, 0xFFFFFFFF),
+                _mk_vr("I", 4, 2), _mk_vw_int("I", 4, 2, 0xFFFFFFFF),
+                _mk_vr("q", 8, 3), _mk_vw_int("Q", 8, 3, 0xFFFFFFFFFFFFFFFF),
+                _mk_vr("Q", 8, 3), _mk_vw_int("Q", 8, 3, 0xFFFFFFFFFFFFFFFF),
+                _mk_vr("f", 4, 2), _mk_vw_flt("f", 4, 2),
+                _mk_vr("d", 8, 3), _mk_vw_flt("d", 8, 3),
+            )
 
         def _mk_r(sz: int, unpack):
             def _r(a: int):
@@ -355,40 +581,9 @@ class RT:
                 return v
             return _w
 
-        def _rB(a: int) -> int:
-            bid = a >> _SHIFT
-            if bid <= 0 or bid >= len(BLK):
-                fail("null pointer dereference" if a == 0 else "not a pointer")
-            blk = BLK[bid]
-            if blk is None:
-                fail("use-after-free")
-            off = (a & OMASK) - BIAS
-            if off < 0:
-                fail("out-of-bounds read before the block")
-            if off >= BLEN[bid]:
-                fail("out-of-bounds read after the block")
-            return blk[off]
-
-        def _wB(a: int, v: int) -> int:
-            bid = a >> _SHIFT
-            if bid <= 0 or bid >= len(BLK):
-                fail("null pointer dereference" if a == 0 else "not a pointer")
-            blk = BLK[bid]
-            if blk is None:
-                fail("use-after-free")
-            if BKIND[bid] == 4:
-                fail("write to read-only memory")
-            off = (a & OMASK) - BIAS
-            if off < 0:
-                fail("out-of-bounds write before the block")
-            if off >= BLEN[bid]:
-                fail("out-of-bounds write after the block")
-            blk[off] = v & 255
-            return v
-
         return (
             _mk_r(1, u_b), _mk_w(1, p_b),
-            _rB, _wB,
+            _mk_r(1, _S_b.unpack_from), _mk_w(1, p_b),
             _mk_r(2, u_h), _mk_w(2, p_h),
             _mk_r(2, u_H), _mk_w(2, p_H),
             _mk_r(4, u_i), _mk_w(4, p_i),
@@ -634,6 +829,14 @@ class RT:
             self._blen.append(size)
             self._bkind.append(kind)
             self._bline.append(line)
+            self._bbase.append(None)
+            self._bslices.append([])
+            self._bcasts.append([])
+            self._bviews.append({})
+            for lst in self._bv_r.values():
+                lst.append(None)
+            for lst in self._bv_w.values():
+                lst.append(None)
             if kind == 1:
                 self._live.add(bid)
             return (bid << _SHIFT) | _BIAS
@@ -658,7 +861,7 @@ class RT:
             self._alloc_sz[p] = size
         return p
 
-    def _pair(self, p: object) -> tuple[mmap.mmap | bytearray, int, int, bool]:
+    def _pair(self, p: object) -> tuple[bytearray, int, int, bool]:
         if p == 0 or p is None:
             self.fail("null pointer")
         if not isinstance(p, int):
@@ -814,6 +1017,7 @@ class RT:
             self.fail("free of non-heap pointer")
         if self._blk[bid] is None or bid not in self._live:
             self.fail("double free")
+        self._release_blk_views(bid)
         self._blk[bid] = None
         self._live.discard(bid)
         return 0

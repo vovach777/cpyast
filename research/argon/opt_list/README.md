@@ -1,71 +1,62 @@
-# `opt_list` — прототип слоя оптимизации `--no-asan` и полигон `palic89`
+# `opt_list` + `opt_views` — оптимизационные проходы для `--no-asan` и полигон `palic89`
 
-Постпроцессор для вывода `cpyast --no-asan` (триплет `any-cpython-any-f64`, плоская `HEAP` без предположений о выравнивании) и воспроизводимый полигон проверки корректности и производительности.
+Постпроцессоры для вывода `cpyast --no-asan` (триплет `any-cpython-any-f64`, плоская куча на `bytearray` с общим реестром из 42 типизированных `memoryview` без предположений о выравнивании) и воспроизводимый полигон проверки корректности и производительности.
 
 ## Состав каталога
 
-- `opt_list.py` — AST-постпроцессор поверх сгенерированного `cpyast --no-asan` кода:
-  1. Агрессивный инлайнинг внутренних нерекурсивных функций с одним выходом (с удалением мёртвых заинлайненных определений).
-  2. Общемодульная статическая промоция однородных неэскейпящих локальных и глобальных буферов (`_rt.malloc`, `_rt.arr`, `_rt.slot`) в нативный Python `list` до порога `MAX_LIST_ELEMS = 262144` (~9 MiB), без предположений о выравнивании и без `deopt`.
-- `palic89_file.c` — файловый CLI-вариант `palic89` (`palic89 <in_file> <out_file>`, без ключей, автоопределение кодирования/декодирования по сигнатуре `P6` / `P89`, ненулевой код возврата и отсутствие выходного файла при битой сигнатуре).
-- `run_polygon.sh` — воспроизводимый прогон с нуля во временном каталоге (`mktemp -d`, очищается при выходе; рабочий каталог репозитория не засоряется).
+- `opt_list.py` — агрессивный инлайнинг внутренних нерекурсивных функций с одним выходом (с удалением мёртвых копий) + общемодульная статическая промоция однородных неэскейпящих локальных и глобальных буферов до `MAX_LIST_ELEMS = 262144` в нативный Python `list`.
+- `opt_views.py` — вынос типизированных `memoryview` из общего реестра `_rt.view_ops()` в преамбулу циклов (`_vb = base >> sh`, `_vr = _Vi[base & (sz - 1)]`, запись через беззнаковый view с маской `_VI[k][b] = v & 0xFFFFFFFF`) + перезагрузка локальных view после вызовов, которые могут выделять память по графу вызовов. На big-endian (`sys.byteorder != 'little'`) оставляет `struct`.
+- `palic89_file.c` — файловый CLI-вариант `palic89` (`palic89 <in_file> <out_file>`, без ключей, автоопределение `P6` / `P89` по сигнатуре, ошибка `rc=1` без создания выходного файла на битой сигнатуре).
+- `test_unaligned.c` — проверка невыровненных `int*` (+1/+2/+3), `short*` (+1) и `double*` (+3/+5) на чтение и запись в циклах против `gcc`.
+- `test_grow_in_loop.c` — проверка роста `bytearray`-кучи (`malloc` внутри тела цикла) при вынесенном view против `gcc` (без `BufferError` и без `ValueError`).
+- `run_polygon.sh` — воспроизводимый прогон с нуля во временном каталоге (`mktemp -d`, очищается при выходе; рабочий каталог репозитория остаётся чистым).
 
 ## Запуск
 
 ```bash
-# Полигон palic89: gcc-эталон, cpyast (--no-asan / --asan), opt_list.py,
-# побайтовый round-trip на compiler/tests/img/*.ppm, негативный тест и бенчмарк
+# Полигон: test_unaligned, test_grow_in_loop, palic89 round-trip, негативный тест и бенчмарк
 bash research/argon/opt_list/run_polygon.sh
 
-# Прогон opt_list.py по всей базе compiler/tests/cases.json (--no-asan)
+# Прогон opt_list, opt_views и связки opt_list+opt_views по всей базе compiler/tests/cases.json
 bash research/argon/opt_list/run_polygon.sh --corpus
 
 # Оба режима подряд
 bash research/argon/opt_list/run_polygon.sh --all
 ```
 
-Отдельный вызов постпроцессора:
+## Результаты прогона (база `7e46e95` + реестр view, Python 3.11.2, 1 поток)
 
-```bash
-python3 research/argon/opt_list/opt_list.py <input_noasan.py> <output_opt.py>
-```
+### 1. Целевые тесты
 
-## Результаты прогона (база `380eeed`, Python 3.11.2, 1 поток)
+- `test_unaligned.c` (`opt_views`: 13 вынесенных view, 0 перезагрузок): `sum_i=3220626978 sum_s=-310 sum_d=110.000000` — совпадение с `gcc -O2` под `opt_views` и `--asan`.
+- `test_grow_in_loop.c` (`opt_views`: 6 вынесенных view, 6 перезагрузок): `acc=13536` — совпадение с `gcc -O2` под `opt_views` и `--asan`, без `BufferError` и без `ValueError`.
 
-### 1. Полигон `palic89_file.c`
+### 2. Полигон `palic89_file.c`
 
-- Заинлайнено 7 функций: `f_alloc_ints`, `f_dec_histogram`, `f_decode_plane`, `f_do_compress`, `f_do_decompress`, `f_enc_histogram`, `f_encode_plane`.
-- Промотировано в `list`: **101** буфер, включая глобалы `v_g_buf`, `v_g_h_freq`, `v_g_h_start`.
-- Обращения к `HEAP` сократились на 96%: `_u*` `105 → 5`, `_p*` `78 → 2`, `_rt.malloc/arr/slot` `8 → 1`.
-- Побайтовый round-trip (`orig.ppm → out.p89 → dec.ppm`, `out.p89 == gcc.p89`): **OK** на всех изображениях (`extreme_80x80.ppm`: 21694 B, `noise_63x65.ppm`: 13546 B, `grad_1x37.ppm`: 144 B).
-- Негативный тест (`BAD!`): `rc=1`, сообщение в `stderr`, выходной файл не создаётся.
+Побайтовый round-trip (`orig.ppm → out.p89 → dec.ppm`, `out.p89 == gcc.p89`) пройден на всех 3 картинках (`extreme_80x80.ppm`, `noise_63x65.ppm`, `grad_1x37.ppm`) для всех вариантов; негативный тест (`BAD!`) даёт `rc=1` и не создаёт выходной файл.
 
-Замер in-process `_rt.run_main` (1 прогрев + 5 прогонов, `min / median` в мс; `gcc -O2` — subprocess для ориентира):
+Замер in-process `_rt.run_main` (1 прогрев + 5 прогонов, `min / median` в мс; `gcc -O2` — subprocess):
 
 | Изображение | Вариант | Encode min / med (мс) | Decode min / med (мс) | Ускорение к flat `--no-asan` (med) |
 | :--- | :--- | :---: | :---: | :---: |
-| `extreme_80x80.ppm` | `gcc -O2` (subproc) | 1.25 / 1.31 | 0.97 / 1.02 | — |
-| `extreme_80x80.ppm` | flat ABI `--asan 24/40` | 197.48 / 200.29 | 156.13 / 158.28 | 0.59× / 0.58× |
-| `extreme_80x80.ppm` | flat ABI `--no-asan` | 109.60 / 117.55 | 88.80 / 91.64 | 1.00× / 1.00× |
-| `extreme_80x80.ppm` | **`opt_list --no-asan`** | **79.39 / 80.15** | **61.79 / 63.59** | **1.47× (−31.8%) / 1.44× (−30.6%)** |
-| `noise_63x65.ppm` | `gcc -O2` (subproc) | 1.00 / 1.11 | 0.90 / 0.94 | — |
-| `noise_63x65.ppm` | flat ABI `--asan 24/40` | 115.75 / 119.71 | 91.86 / 92.25 | 0.58× / 0.60× |
-| `noise_63x65.ppm` | flat ABI `--no-asan` | 65.52 / 69.11 | 54.60 / 55.31 | 1.00× / 1.00× |
-| `noise_63x65.ppm` | **`opt_list --no-asan`** | **48.60 / 49.45** | **38.97 / 39.48** | **1.40× (−28.4%) / 1.40× (−28.6%)** |
+| `extreme_80x80.ppm` | `gcc -O2` (subproc) | 1.35 / 1.43 | 1.05 / 1.08 | — |
+| `extreme_80x80.ppm` | `--asan` (до per-block views, `7e46e95`) | 205.26 / 211.65 | 159.41 / 161.48 | — |
+| `extreme_80x80.ppm` | `--asan` (после per-block views) | 179.07 / 186.41 | 137.91 / 138.32 | 1.14× / 1.17× к `--asan` до |
+| `extreme_80x80.ppm` | flat ABI `--no-asan` | 109.61 / 115.18 | 87.76 / 92.20 | 1.00× / 1.00× |
+| `extreme_80x80.ppm` | `+ view` (`opt_views`) | 103.09 / 108.19 | 76.60 / 78.99 | 1.06× / 1.17× |
+| `extreme_80x80.ppm` | `+ opt_list` | 82.98 / 84.17 | 62.56 / 65.04 | 1.37× / 1.42× |
+| `extreme_80x80.ppm` | **`+ opt_list + view`** | **79.09 / 82.10** | **63.88 / 65.12** | **1.40× / 1.42×** |
+| `noise_63x65.ppm` | `gcc -O2` (subproc) | 1.19 / 1.22 | 0.98 / 1.01 | — |
+| `noise_63x65.ppm` | `--asan` (до per-block views, `7e46e95`) | 120.53 / 123.05 | 93.00 / 95.79 | — |
+| `noise_63x65.ppm` | `--asan` (после per-block views) | 104.50 / 108.13 | 82.69 / 85.55 | 1.14× / 1.12× к `--asan` до |
+| `noise_63x65.ppm` | flat ABI `--no-asan` | 67.12 / 69.23 | 54.02 / 57.31 | 1.00× / 1.00× |
+| `noise_63x65.ppm` | `+ view` (`opt_views`) | 63.00 / 65.16 | 48.36 / 49.20 | 1.06× / 1.16× |
+| `noise_63x65.ppm` | `+ opt_list` | 47.02 / 48.73 | 38.84 / 41.25 | 1.42× / 1.39× |
+| `noise_63x65.ppm` | **`+ opt_list + view`** | **48.14 / 48.75** | **38.76 / 40.55** | **1.42× / 1.41×** |
 
-### 2. База тестов `compiler/tests/cases.json` (`--corpus`)
+### 3. База тестов `compiler/tests/cases.json` (`--corpus`)
 
-- Всего записей в `cases.json`: **128**
-- Пропущено на этапе компиляции (ожидаемые ошибки компилятора): **3** (`unknown_function`, `goto_undef_label`, `uring_int128`)
-- Пропущено как ASan-only негативные тесты (требуют `--asan` для срабатывания): **17**
-- Проверено в `--no-asan` через `opt_list.py`: **108 / 108 PASS**
-  - Оптимизировано (инлайнинг и/или промоция в `list`): **37**
-  - Консервативный no-op (оставлено в плоской `HEAP`): **71**
-  - Поломок: **0**
-
-## Ограничения прототипа
-
-- Предназначен только для `--no-asan`.
-- Не инлайнит рекурсивные функции и функции с ранним `return`.
-- Побайтовые буферы (`char*` / `uint8_t*`) и цели `memcpy`/`memset` остаются в плоской `HEAP`.
-- Для динамических `malloc(n * sizeof(T))` проверяется статическая кратность размеру элемента; runtime-ограничение `n <= MAX_LIST_ELEMS` на произвольном входе выносится в полноценную интеграцию в `cpyast`.
+Всего записей: **128** (`3` compile-error skip: `unknown_function`, `goto_undef_label`, `uring_int128`; `17` ASan-only негативных skip; **108** проверяемых в `--no-asan`):
+- `opt_list`: **108 / 108 PASS** (`37` opt, `71` no-op, **0 FAIL**)
+- `opt_views`: **108 / 108 PASS** (`29` opt, `79` no-op, **0 FAIL**)
+- `opt_list + opt_views`: **108 / 108 PASS** (`42` opt, `66` no-op, **0 FAIL**)
