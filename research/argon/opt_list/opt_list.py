@@ -53,6 +53,18 @@ def _count_stmts(stmts: list[ast.stmt]) -> int:
     return n
 
 
+def _has_main_entry(tree: ast.Module) -> bool:
+    for st in tree.body:
+        if (
+            isinstance(st, ast.If)
+            and isinstance(st.test, ast.Compare)
+            and isinstance(st.test.left, ast.Name)
+            and st.test.left.id == "__name__"
+        ):
+            return True
+    return False
+
+
 def _has_early_return(stmts: list[ast.stmt]) -> bool:
     for i, s in enumerate(stmts):
         if isinstance(s, ast.Return):
@@ -62,6 +74,98 @@ def _has_early_return(stmts: list[ast.stmt]) -> bool:
             for n in ast.walk(s):
                 if isinstance(n, ast.Return):
                     return True
+    return False
+
+
+def _contains_return(node: ast.AST) -> bool:
+    for n in ast.walk(node):
+        if isinstance(n, ast.Return):
+            return True
+    return False
+
+
+def _always_returns(stmts: list[ast.stmt]) -> bool:
+    for s in stmts:
+        if isinstance(s, ast.Return):
+            return True
+        if isinstance(s, ast.If) and s.orelse:
+            if _always_returns(s.body) and _always_returns(s.orelse):
+                return True
+    return False
+
+
+def _can_lower_returns(stmts: list[ast.stmt]) -> bool:
+    """True if all Return statements can be lowered cleanly without loop/flag wrappers."""
+    for s in stmts:
+        if isinstance(s, ast.Return):
+            return True
+        if isinstance(s, (ast.For, ast.While, ast.Try, ast.With)):
+            if _contains_return(s):
+                return False
+            continue
+        if isinstance(s, ast.If):
+            if not _contains_return(s):
+                continue
+            if not _can_lower_returns(s.body) or not _can_lower_returns(s.orelse):
+                return False
+            b_ret = _always_returns(s.body)
+            e_ret = _always_returns(s.orelse) if s.orelse else False
+            b_has = any(_contains_return(x) for x in s.body)
+            e_has = any(_contains_return(x) for x in s.orelse)
+            if (b_has and not b_ret) or (e_has and not e_ret):
+                return False
+            if b_ret and e_ret:
+                return True
+            continue
+        if _contains_return(s):
+            return False
+    return True
+
+
+def _lower_returns(stmts: list[ast.stmt], target_name: str | None) -> list[ast.stmt]:
+    """Lower Return statements in stmts (verified by _can_lower_returns) into assignments/if-else."""
+    out: list[ast.stmt] = []
+    for i, s in enumerate(stmts):
+        if isinstance(s, ast.Return):
+            if target_name is not None:
+                val = s.value if s.value is not None else ast.Constant(0)
+                out.append(ast.Assign(targets=[ast.Name(id=target_name, ctx=ast.Store())], value=val))
+            elif s.value is not None:
+                out.append(ast.Expr(value=s.value))
+            return out
+        if isinstance(s, ast.If) and _contains_return(s):
+            b_ret = _always_returns(s.body)
+            e_ret = _always_returns(s.orelse) if s.orelse else False
+            rest = stmts[i + 1 :]
+            if b_ret and e_ret:
+                new_b = _lower_returns(s.body, target_name)
+                new_e = _lower_returns(s.orelse, target_name)
+                out.append(ast.If(test=s.test, body=new_b or [ast.Pass()], orelse=new_e))
+                return out
+            if b_ret and not e_ret:
+                new_b = _lower_returns(s.body, target_name)
+                new_e = _lower_returns(list(s.orelse) + rest, target_name)
+                if not new_b:
+                    if new_e:
+                        out.append(ast.If(test=ast.UnaryOp(op=ast.Not(), operand=s.test), body=new_e, orelse=[]))
+                else:
+                    out.append(ast.If(test=s.test, body=new_b, orelse=new_e))
+                return out
+            if e_ret and not b_ret:
+                new_b = _lower_returns(list(s.body) + rest, target_name)
+                new_e = _lower_returns(s.orelse, target_name)
+                out.append(ast.If(test=s.test, body=new_b or [ast.Pass()], orelse=new_e))
+                return out
+        out.append(s)
+    if target_name is not None and not _always_returns(stmts):
+        out.append(ast.Assign(targets=[ast.Name(id=target_name, ctx=ast.Store())], value=ast.Constant(0)))
+    return out
+
+
+def _fn_returns_value(fn: ast.FunctionDef) -> bool:
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Return) and n.value is not None:
+            return True
     return False
 
 
@@ -108,10 +212,18 @@ def _rename_locals(fn: ast.FunctionDef, prefix: str, globals_set: set[str]) -> t
     return [rename_map[p] for p in params], new_body
 
 
-def inline_pass(tree: ast.Module) -> tuple[ast.Module, list[str]]:
+def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[ast.Module, list[str]]:
     funcs: dict[str, ast.FunctionDef] = {
         s.name: s for s in tree.body if isinstance(s, ast.FunctionDef)
     }
+    whole_program = _has_main_entry(tree)
+    if whole_program:
+        # Whole-program mode (-fwhole-program): all non-entry functions are internal.
+        internal_fns: set[str] = {k for k in funcs if k not in ("f_main", "main")}
+    else:
+        # Library/module without entry point: only static functions are internal.
+        internal_fns = (set(static_fns) & set(funcs)) if static_fns else set()
+
     mod_globals: set[str] = set(funcs.keys())
     ftab_taken: set[str] = set()
     for s in tree.body:
@@ -130,15 +242,44 @@ def inline_pass(tree: ast.Module) -> tuple[ast.Module, list[str]]:
 
     callees: dict[str, set[str]] = {k: set() for k in funcs}
     call_cnt: dict[str, int] = {k: 0 for k in funcs}
-    for fname, fn in funcs.items():
-        for n in ast.walk(fn):
+    loop_call_cnt: dict[str, int] = {k: 0 for k in funcs}
+
+    def _scan_calls_in_expr(expr: ast.AST, caller: str, loop_depth: int) -> None:
+        for n in ast.walk(expr):
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in funcs:
-                callees[fname].add(n.func.id)
+                callees[caller].add(n.func.id)
                 call_cnt[n.func.id] += 1
+                if loop_depth > 0:
+                    loop_call_cnt[n.func.id] += 1
+
+    def _scan_calls(stmts: list[ast.stmt], caller: str, loop_depth: int) -> None:
+        for s in stmts:
+            if isinstance(s, ast.While):
+                _scan_calls_in_expr(s.test, caller, loop_depth + 1)
+                _scan_calls(s.body, caller, loop_depth + 1)
+                _scan_calls(s.orelse, caller, loop_depth)
+            elif isinstance(s, ast.For):
+                _scan_calls_in_expr(s.iter, caller, loop_depth)
+                _scan_calls(s.body, caller, loop_depth + 1)
+                _scan_calls(s.orelse, caller, loop_depth)
+            else:
+                for field, val in ast.iter_fields(s):
+                    if field in ("body", "orelse", "finalbody"):
+                        if isinstance(val, list):
+                            _scan_calls(val, caller, loop_depth)
+                    elif isinstance(val, ast.AST):
+                        _scan_calls_in_expr(val, caller, loop_depth)
+                    elif isinstance(val, list):
+                        for item in val:
+                            if isinstance(item, ast.AST):
+                                _scan_calls_in_expr(item, caller, loop_depth)
+
+    for fname, fn in funcs.items():
+        _scan_calls(fn.body, fname, 0)
 
     recursive: set[str] = set()
     for fname in funcs:
-        seen = set()
+        seen: set[str] = set()
         stack = list(callees[fname])
         while stack:
             cur = stack.pop()
@@ -149,21 +290,52 @@ def inline_pass(tree: ast.Module) -> tuple[ast.Module, list[str]]:
                 seen.add(cur)
                 stack.extend(callees.get(cur, ()))
 
-    inlineable: set[str] = set()
+    # Cost model for inlining:
+    # - Internal (static, or any non-entry fn in whole-program mode):
+    #   * single-call (calls == 1, sz <= 400): net code growth = 0 (body eliminated)
+    #   * tiny (sz <= 8): always inline
+    #   * small/medium (sz <= 16, sz * calls <= 250): inline all sites
+    #   * loop-hot (loop_calls > 0, sz <= 40, sz * calls <= 300): inline all sites
+    #   * pointer/heap helper (ptr=True, unlocks opt_list): sz <= 80 & sz * calls <= 350, or sz <= 120 & calls <= 4
+    #   * loop-only fallback (loop_calls > 0, sz <= 50, sz * loop_calls <= 200): inline inside loops only
+    # - External (non-static in library module without entry point): conservative sz <= 8 only (body kept).
+    all_site_inline: set[str] = set()
+    loop_only_inline: set[str] = set()
     expr_inlineable: set[str] = set()
+    fn_sizes: dict[str, int] = {}
+
     for fname, fn in funcs.items():
         if fname in ("f_main", "main") or fname in recursive or fname in ftab_taken:
             continue
-        if _has_early_return(fn.body):
+        if fn.args.vararg is not None or fn.args.kwarg is not None:
+            continue
+        if not _can_lower_returns(fn.body):
             continue
         sz = _count_stmts(fn.body)
-        if call_cnt[fname] == 1 and sz <= 300:
-            inlineable.add(fname)
-        elif _uses_or_returns_ptr(fn) and (sz <= 60 or (sz <= 120 and call_cnt[fname] <= 4)):
-            inlineable.add(fname)
-        elif sz <= 8:
-            inlineable.add(fname)
-        if fname in inlineable and sz <= 8 and fn.body and isinstance(fn.body[-1], ast.Return) and fn.body[-1].value is not None:
+        fn_sizes[fname] = sz
+        calls = call_cnt[fname]
+        lcalls = loop_call_cnt[fname]
+        ptr = _uses_or_returns_ptr(fn)
+
+        if fname in internal_fns:
+            net_growth = sz * max(calls - 1, 0)
+            if calls == 1 and sz <= 350:
+                all_site_inline.add(fname)
+            elif sz <= 4:
+                all_site_inline.add(fname)
+            elif lcalls > 0 and sz <= 20 and net_growth <= 120:
+                all_site_inline.add(fname)
+            elif ptr and (sz <= 60 or (sz <= 120 and calls <= 4)):
+                all_site_inline.add(fname)
+            elif lcalls == 0 and sz <= 8 and net_growth <= 48:
+                all_site_inline.add(fname)
+            elif lcalls > 0 and sz <= 30 and sz * lcalls <= 150:
+                loop_only_inline.add(fname)
+        else:
+            if sz <= 4:
+                all_site_inline.add(fname)
+
+        if (fname in all_site_inline or fname in loop_only_inline) and sz <= 20 and _fn_returns_value(fn):
             expr_inlineable.add(fname)
 
     fn_globals: dict[str, set[str]] = {}
@@ -176,108 +348,174 @@ def inline_pass(tree: ast.Module) -> tuple[ast.Module, list[str]]:
 
     il_id = [0]
     inlined_names: list[str] = []
+    MAX_CALLER_STMTS = 4000
 
-    def _hoist_expr_calls(expr: ast.expr, pre: list[ast.stmt], caller_globals: set[str]) -> ast.expr:
-        """Inline calls to small expression-inlineable functions in unconditionally-evaluated subexpressions."""
+    def _should_inline(cname: str, loop_depth: int, budget: list[int], is_expr: bool = False) -> bool:
+        if is_expr and cname not in expr_inlineable:
+            return False
+        if cname in all_site_inline:
+            ok = True
+        elif cname in loop_only_inline and loop_depth > 0:
+            ok = True
+        else:
+            ok = False
+        if not ok:
+            return False
+        sz = fn_sizes.get(cname, 0)
+        if budget[0] + sz > MAX_CALLER_STMTS:
+            return False
+        return True
+
+    def _inline_call_stmts(
+        cname: str,
+        args: list[ast.expr],
+        target_name: str | None,
+        caller_globals: set[str],
+        loop_depth: int,
+        budget: list[int],
+    ) -> list[ast.stmt]:
+        callee = funcs[cname]
+        il_id[0] += 1
+        prefix = f"_i{il_id[0]}_"
+        pnames, cbody = _rename_locals(callee, prefix, mod_globals)
+        caller_globals.update(fn_globals[cname])
+        res: list[ast.stmt] = []
+        for pn, arg in zip(pnames, args):
+            res.append(ast.Assign(targets=[ast.Name(id=pn, ctx=ast.Store())], value=arg))
+        lowered = _lower_returns(cbody, target_name)
+        budget[0] += fn_sizes.get(cname, len(lowered))
+        res.extend(expand_stmts(lowered, caller_globals, loop_depth, budget))
+        inlined_names.append(cname)
+        return res
+
+    def _hoist_expr_calls(
+        expr: ast.expr,
+        pre: list[ast.stmt],
+        caller_globals: set[str],
+        loop_depth: int,
+        budget: list[int],
+    ) -> ast.expr:
+        """Inline calls to expression-inlineable functions in unconditionally-evaluated subexpressions."""
         if isinstance(expr, (ast.BoolOp, ast.IfExp, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             return expr
         if isinstance(expr, ast.BinOp):
-            expr.left = _hoist_expr_calls(expr.left, pre, caller_globals)
-            expr.right = _hoist_expr_calls(expr.right, pre, caller_globals)
+            expr.left = _hoist_expr_calls(expr.left, pre, caller_globals, loop_depth, budget)
+            expr.right = _hoist_expr_calls(expr.right, pre, caller_globals, loop_depth, budget)
             return expr
         if isinstance(expr, ast.UnaryOp):
-            expr.operand = _hoist_expr_calls(expr.operand, pre, caller_globals)
+            expr.operand = _hoist_expr_calls(expr.operand, pre, caller_globals, loop_depth, budget)
+            return expr
+        if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+            expr.left = _hoist_expr_calls(expr.left, pre, caller_globals, loop_depth, budget)
+            expr.comparators[0] = _hoist_expr_calls(expr.comparators[0], pre, caller_globals, loop_depth, budget)
+            return expr
+        if isinstance(expr, (ast.Tuple, ast.List)):
+            expr.elts = [_hoist_expr_calls(e, pre, caller_globals, loop_depth, budget) for e in expr.elts]
             return expr
         if isinstance(expr, ast.Subscript):
-            expr.value = _hoist_expr_calls(expr.value, pre, caller_globals)
+            expr.value = _hoist_expr_calls(expr.value, pre, caller_globals, loop_depth, budget)
             if isinstance(expr.slice, ast.expr):
-                expr.slice = _hoist_expr_calls(expr.slice, pre, caller_globals)
+                expr.slice = _hoist_expr_calls(expr.slice, pre, caller_globals, loop_depth, budget)
             return expr
         if isinstance(expr, ast.Call):
-            expr.args = [_hoist_expr_calls(a, pre, caller_globals) for a in expr.args]
+            expr.args = [_hoist_expr_calls(a, pre, caller_globals, loop_depth, budget) for a in expr.args]
             if (
                 isinstance(expr.func, ast.Name)
-                and expr.func.id in expr_inlineable
                 and not expr.keywords
+                and expr.func.id in funcs
                 and len(expr.args) == len(funcs[expr.func.id].args.args)
+                and _should_inline(expr.func.id, loop_depth, budget, is_expr=True)
             ):
                 cname = expr.func.id
-                callee = funcs[cname]
-                il_id[0] += 1
-                prefix = f"_i{il_id[0]}_"
-                pnames, cbody = _rename_locals(callee, prefix, mod_globals)
-                caller_globals.update(fn_globals[cname])
-                for pn, arg in zip(pnames, expr.args):
-                    pre.append(ast.Assign(targets=[ast.Name(id=pn, ctx=ast.Store())], value=arg))
-                ret = cbody.pop()
-                assert isinstance(ret, ast.Return) and ret.value is not None
-                pre.extend(expand_stmts(cbody, caller_globals))
-                rname = f"{prefix}ret"
-                pre.append(ast.Assign(targets=[ast.Name(id=rname, ctx=ast.Store())], value=ret.value))
-                inlined_names.append(cname)
+                rname = f"_i{il_id[0] + 1}_ret"
+                pre.extend(_inline_call_stmts(cname, expr.args, rname, caller_globals, loop_depth, budget))
                 return ast.Name(id=rname, ctx=ast.Load())
             return expr
         return expr
 
-    def expand_stmts(stmts: list[ast.stmt], caller_globals: set[str]) -> list[ast.stmt]:
+    def expand_stmts(
+        stmts: list[ast.stmt],
+        caller_globals: set[str],
+        loop_depth: int,
+        budget: list[int],
+    ) -> list[ast.stmt]:
         out: list[ast.stmt] = []
         for s in stmts:
-            if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Name) and s.value.func.id in inlineable:
-                cname = s.value.func.id
-                callee = funcs[cname]
-                il_id[0] += 1
-                pnames, cbody = _rename_locals(callee, f"_i{il_id[0]}_", mod_globals)
-                caller_globals.update(fn_globals[cname])
-                for pn, arg in zip(pnames, s.value.args):
-                    out.append(ast.Assign(targets=[ast.Name(id=pn, ctx=ast.Store())], value=arg))
-                if cbody and isinstance(cbody[-1], ast.Return):
-                    ret = cbody.pop()
-                    if ret.value is not None:
-                        cbody.append(ast.Expr(value=ret.value))
-                out.extend(expand_stmts(cbody, caller_globals))
-                inlined_names.append(cname)
+            if (
+                isinstance(s, ast.Expr)
+                and isinstance(s.value, ast.Call)
+                and isinstance(s.value.func, ast.Name)
+                and not s.value.keywords
+                and s.value.func.id in funcs
+                and len(s.value.args) == len(funcs[s.value.func.id].args.args)
+                and _should_inline(s.value.func.id, loop_depth, budget, is_expr=False)
+            ):
+                pre_args: list[ast.stmt] = []
+                new_args = [_hoist_expr_calls(a, pre_args, caller_globals, loop_depth, budget) for a in s.value.args]
+                out.extend(pre_args)
+                out.extend(_inline_call_stmts(s.value.func.id, new_args, None, caller_globals, loop_depth, budget))
                 continue
-            if (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
-                    and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Name) and s.value.func.id in inlineable):
-                cname = s.value.func.id
-                callee = funcs[cname]
-                il_id[0] += 1
-                pnames, cbody = _rename_locals(callee, f"_i{il_id[0]}_", mod_globals)
-                caller_globals.update(fn_globals[cname])
-                for pn, arg in zip(pnames, s.value.args):
-                    out.append(ast.Assign(targets=[ast.Name(id=pn, ctx=ast.Store())], value=arg))
-                if cbody and isinstance(cbody[-1], ast.Return):
-                    ret = cbody.pop()
-                    val = ret.value if ret.value is not None else ast.Constant(0)
-                    cbody.append(ast.Assign(targets=[ast.Name(id=s.targets[0].id, ctx=ast.Store())], value=val))
-                out.extend(expand_stmts(cbody, caller_globals))
-                inlined_names.append(cname)
+            if (
+                isinstance(s, ast.Assign)
+                and len(s.targets) == 1
+                and isinstance(s.targets[0], ast.Name)
+                and isinstance(s.value, ast.Call)
+                and isinstance(s.value.func, ast.Name)
+                and not s.value.keywords
+                and s.value.func.id in funcs
+                and len(s.value.args) == len(funcs[s.value.func.id].args.args)
+                and _should_inline(s.value.func.id, loop_depth, budget, is_expr=False)
+            ):
+                pre_args = []
+                new_args = [_hoist_expr_calls(a, pre_args, caller_globals, loop_depth, budget) for a in s.value.args]
+                out.extend(pre_args)
+                out.extend(_inline_call_stmts(s.value.func.id, new_args, s.targets[0].id, caller_globals, loop_depth, budget))
                 continue
             if isinstance(s, ast.Assign):
                 pre: list[ast.stmt] = []
-                s.value = _hoist_expr_calls(s.value, pre, caller_globals)
+                s.value = _hoist_expr_calls(s.value, pre, caller_globals, loop_depth, budget)
                 out.extend(pre)
             elif isinstance(s, ast.Return) and s.value is not None:
                 pre = []
-                s.value = _hoist_expr_calls(s.value, pre, caller_globals)
+                s.value = _hoist_expr_calls(s.value, pre, caller_globals, loop_depth, budget)
                 out.extend(pre)
             elif isinstance(s, ast.Expr):
                 pre = []
-                s.value = _hoist_expr_calls(s.value, pre, caller_globals)
+                s.value = _hoist_expr_calls(s.value, pre, caller_globals, loop_depth, budget)
                 out.extend(pre)
-            for attr in ("body", "orelse", "finalbody"):
-                sub = getattr(s, attr, None)
-                if isinstance(sub, list):
-                    setattr(s, attr, expand_stmts(sub, caller_globals))
+            elif isinstance(s, ast.If):
+                pre = []
+                s.test = _hoist_expr_calls(s.test, pre, caller_globals, loop_depth, budget)
+                out.extend(pre)
+            elif isinstance(s, ast.For):
+                pre = []
+                s.iter = _hoist_expr_calls(s.iter, pre, caller_globals, loop_depth, budget)
+                out.extend(pre)
+
+            if isinstance(s, (ast.For, ast.While)):
+                s.body = expand_stmts(s.body, caller_globals, loop_depth + 1, budget)
+                if s.orelse:
+                    s.orelse = expand_stmts(s.orelse, caller_globals, loop_depth, budget)
+            else:
+                for attr in ("body", "orelse", "finalbody"):
+                    sub = getattr(s, attr, None)
+                    if isinstance(sub, list):
+                        setattr(s, attr, expand_stmts(sub, caller_globals, loop_depth, budget))
             out.append(s)
         return out
 
     new_body: list[ast.stmt] = []
     for s in tree.body:
         if isinstance(s, ast.FunctionDef):
-            if s.name not in inlineable or s.name in ftab_taken:
+            keep_and_expand = (
+                s.name not in all_site_inline
+                or s.name in ftab_taken
+                or s.name not in internal_fns
+            )
+            if keep_and_expand:
                 cg = set(fn_globals[s.name])
-                s.body = expand_stmts(s.body, cg)
+                budget = [_count_stmts(s.body)]
+                s.body = expand_stmts(s.body, cg, 0, budget)
                 extra_g = sorted(cg - fn_globals[s.name])
                 if extra_g:
                     inserted = False
@@ -288,25 +526,13 @@ def inline_pass(tree: ast.Module) -> tuple[ast.Module, list[str]]:
                             break
                     if not inserted:
                         s.body.insert(0, ast.Global(names=extra_g))
-                new_body.append(s)
-            else:
-                new_body.append(s)
+            new_body.append(s)
         else:
             new_body.append(s)
 
-    still_called: set[str] = set(ftab_taken)
-    for s in new_body:
-        if isinstance(s, ast.FunctionDef) and s.name not in inlineable:
-            for n in ast.walk(s):
-                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
-                    still_called.add(n.func.id)
-    final_body = [
-        s for s in new_body
-        if not (isinstance(s, ast.FunctionDef) and s.name in inlineable and s.name not in still_called)
-    ]
-    tree.body = final_body
+    tree.body = new_body
+    eliminate_dead_functions(tree, static_fns=static_fns)
     return tree, inlined_names
-
 
 def _match_alloc(val: ast.expr) -> tuple[str, ast.expr, int] | None:
     if not (isinstance(val, ast.Call) and isinstance(val.func, ast.Attribute)
@@ -463,7 +689,7 @@ def _make_list_clone(fn: ast.FunctionDef, fmt_info: tuple[str, int, object]) -> 
     return clone
 
 
-def promote_lists_module(tree: ast.Module) -> tuple[int, list[str]]:
+def promote_lists_module(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[int, list[str]]:
     """Whole-module homogeneous non-escaping list promotion for locals, globals, ptr-tables, and closed _FTAB tables."""
     funcs: dict[str, ast.FunctionDef] = {
         s.name: s for s in tree.body if isinstance(s, ast.FunctionDef)
@@ -606,7 +832,7 @@ def promote_lists_module(tree: ast.Module) -> tuple[int, list[str]]:
         scan_allocs(fname, fn.body)
 
     if not allocs:
-        eliminate_dead_functions(tree)
+        eliminate_dead_functions(tree, static_fns=static_fns)
         return 0, []
 
     # Do not treat ftab_tables as regular pointer-to-list candidates (they are handled via ftab specialization)
@@ -819,7 +1045,7 @@ def promote_lists_module(tree: ast.Module) -> tuple[int, list[str]]:
                     del promoted[dk]; changed = True
 
     if not promoted:
-        eliminate_dead_functions(tree)
+        eliminate_dead_functions(tree, static_fns=static_fns)
         return 0, []
 
     # Collect which ftab_tables & fctn_vars actually need list-specialized clones
@@ -990,7 +1216,7 @@ def promote_lists_module(tree: ast.Module) -> tuple[int, list[str]]:
         new_tree_body[entry_idx:entry_idx] = tab_lists_to_insert
 
     tree.body = new_tree_body
-    eliminate_dead_functions(tree)
+    eliminate_dead_functions(tree, static_fns=static_fns)
     names = sorted(f"{sc}:{nm}({promoted[(sc, nm)][0]})" for sc, nm in promoted)
     return len(promoted), names
 
@@ -1009,25 +1235,17 @@ def _is_pure_init_expr(e: ast.expr) -> bool:
     return False
 
 
-def eliminate_dead_functions(tree: ast.Module) -> list[str]:
+def eliminate_dead_functions(tree: ast.Module, static_fns: set[str] | None = None) -> list[str]:
     """Remove unreachable functions, dead `_rt.reg_fn` entries, dead pure global tables, and unused `_FTAB`.
 
     Keeps any function reachable from the module entry point (`_rt.run_main(...)`) or from
     any live top-level initializer, including functions whose address is taken via `_rt.reg_fn(...)`
-    or stored into a live table/variable. If no `__main__` entry guard is present, preserves all
-    functions conservatively.
+    or stored into a live table/variable. If no `__main__` entry guard is present, treats all
+    non-static functions and top-level globals as exported roots and only eliminates unreachable
+    `static_fns` (if provided).
     """
-    has_main_entry = False
-    for st in tree.body:
-        if (
-            isinstance(st, ast.If)
-            and isinstance(st.test, ast.Compare)
-            and isinstance(st.test.left, ast.Name)
-            and st.test.left.id == "__name__"
-        ):
-            has_main_entry = True
-            break
-    if not has_main_entry:
+    has_main_entry = _has_main_entry(tree)
+    if not has_main_entry and not static_fns:
         return []
 
     funcs: dict[str, ast.FunctionDef] = {
@@ -1071,7 +1289,7 @@ def eliminate_dead_functions(tree: ast.Module) -> list[str]:
     pure_global_stmt_ids: set[int] = set()
     pure_global_candidates: set[str] = set()
 
-    for st in tree.body:
+    for st in (tree.body if has_main_entry else []):
         if isinstance(st, ast.FunctionDef) or id(st) in reg_fn_stmt_ids or id(st) in ftab_bind_ids:
             continue
         if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
@@ -1161,6 +1379,9 @@ def eliminate_dead_functions(tree: ast.Module) -> list[str]:
             if nm in pure_global_stmts and nm not in live_globals:
                 live_globals.add(nm)
                 worklist.append(f"G:{nm}")
+
+    if not has_main_entry:
+        _mark_names({fn for fn in funcs if fn not in (static_fns or set())})
 
     # Seed reachability from all non-removable top-level statements (including `if __name__ == '__main__':`)
     for st in tree.body:

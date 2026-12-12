@@ -80,7 +80,12 @@ def _load_research_pass(mod_name: str):
     return mod
 
 
-def _apply_opt_passes(py_code: str, opt_level: int, no_inline: bool) -> tuple[str, ast.Module | None]:
+def _apply_opt_passes(
+    py_code: str,
+    opt_level: int,
+    no_inline: bool,
+    static_fns: set[str] | None = None,
+) -> tuple[str, ast.Module | None]:
     if opt_level <= 0:
         return py_code, None
     opt_views = _load_research_pass("opt_views")
@@ -99,8 +104,8 @@ def _apply_opt_passes(py_code: str, opt_level: int, no_inline: bool) -> tuple[st
             with open(cur, encoding="utf-8") as f:
                 tree = ast.parse(f.read())
             if not no_inline:
-                tree, _ = opt_list.inline_pass(tree)
-            opt_list.promote_lists_module(tree)
+                tree, _ = opt_list.inline_pass(tree, static_fns=static_fns)
+            opt_list.promote_lists_module(tree, static_fns=static_fns)
             ast.fix_missing_locations(tree)
             with open(nxt, "w", encoding="utf-8") as f:
                 f.write(ast.unparse(tree) + "\n")
@@ -326,7 +331,7 @@ def _cli(argv: list[str]) -> int:
     py_text = compiled.python
     py_mod = compiled.module
     if opt_level >= 1 and not asan:
-        py_text, opt_mod = _apply_opt_passes(py_text, opt_level, no_inline)
+        py_text, opt_mod = _apply_opt_passes(py_text, opt_level, no_inline, static_fns=compiled.static_functions)
         if opt_mod is not None:
             py_mod = opt_mod
     if standalone:

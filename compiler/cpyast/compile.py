@@ -168,6 +168,7 @@ class Compiled:
     main_py: str | None
     main_params: int
     functions: list[str]
+    static_functions: set[str] = field(default_factory=set)
 
 
 BUILTIN_FUNCS = {
@@ -407,6 +408,7 @@ class Compiler:
         self.main_py: str | None = None
         self.main_params = 0
         self.fn_names: list[str] = []
+        self.static_fns: set[str] = set()
         self._emitted_globals: set[str] = set()
         self.file = "<input>"
         self.lmap: dict[tuple[str, int], tuple[str, int, str]] = {}
@@ -4693,6 +4695,8 @@ class Compiler:
             self.global_scope.table[name] = Sym(name, py, ty, "func", defined=False)
         elif existing.kind == "func" and not _ty_compat(existing.ty, ty):
             self.err(f"conflicting types for '{name}'", decl)
+        if "static" in (decl.storage or []):
+            self.static_fns.add(self.global_scope.table[name].py)
 
     def _reg_builtin_func(self, name: str, decl: c_ast.Decl) -> None:
         if name in self.global_scope.table and self.global_scope.table[name].kind == "builtin":
@@ -4722,6 +4726,8 @@ class Compiler:
             existing.ty = ty
             existing.kind = "func"
             existing.defined = True
+        if "static" in (decl.storage or []):
+            self.static_fns.add(self.global_scope.table[name].py)
         self.fn_names.append(name)
 
     def emit_global(self, decl: c_ast.Decl) -> None:
@@ -5758,6 +5764,7 @@ def compile_c(
         main_py=comp.main_py,
         main_params=comp.main_params,
         functions=comp.fn_names,
+        static_functions=set(comp.static_fns),
     )
 
 
@@ -5932,6 +5939,7 @@ def compile_files(
                 main_py=compiled.main_py,
                 main_params=compiled.main_params,
                 functions=compiled.functions,
+                static_functions=compiled.static_functions,
             )
         return compiled
     combined_ext: list = []
@@ -5966,4 +5974,5 @@ def compile_files(
         main_py=comp.main_py,
         main_params=comp.main_params,
         functions=comp.fn_names,
+        static_functions=set(comp.static_fns),
     )
