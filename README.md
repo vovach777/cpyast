@@ -36,8 +36,9 @@ Fast mode (no memory sanitizer, `-O0`) is the default. Unknown options print an 
 | `--heap=MiB`, `--stack=MiB`, `--mem-reserve=MiB` | Accepted with warning (`bytearray` heap grows on demand) | — |
 | `-D NAME[=V]`, `-U NAME`, `-I DIR` | Preprocessor macro/include controls (attached or separated) | — |
 | `-Wall`, `--pedantic`, `-Werror` | Accepted for CLI compatibility | `--Werror` |
-| `--standalone` | Embed `cpyast` runtime into generated `.py` | — |
-| `--strip`, `--compact`, `--line-buffered`, `--indent=N`, `--use-rt` | Accepted for CLI compatibility | — |
+| `--standalone` | Embed `cpyast` runtime into generated `.py` (default, compatibility) | — |
+| `--use-rt` | Import external `cpyast.rt` instead of embedding runtime | — |
+| `--strip`, `--compact`, `--line-buffered`, `--indent=N` | Accepted for CLI compatibility | — |
 | `-c`, `--mod NAME`, `--emit-rt` | Reserved for separate module linking (not yet implemented) | — |
 | `-h` | Show help and exit | `--help` |
 | `--version` | Show version and ABI triplet (`any-cpython-any-f64`) | — |

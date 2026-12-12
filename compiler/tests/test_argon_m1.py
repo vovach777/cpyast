@@ -273,10 +273,31 @@ def test_multifile_and_standalone() -> None:
         subprocess.check_call(["gcc", "-O0", ac, bc, "-o", gbin])
         g_out = subprocess.check_output([gbin], text=True)
         c_out = subprocess.check_output([sys.executable, str(CPYAST), "--run", ac, bc], text=True)
-        subprocess.check_call([sys.executable, str(CPYAST), "--standalone", ac, bc, "-o", outpy])
         clean_env = {"PATH": os.environ.get("PATH", ""), "CPYAST_FLOAT_BACKEND": "struct"}
-        st_out = subprocess.check_output([sys.executable, "-I", outpy], cwd="/tmp", env=clean_env, text=True)
-        assert g_out == c_out == st_out, f"multifile/standalone mismatch: {g_out!r} vs {c_out!r} vs {st_out!r}"
+        # Default -o is standalone (amalgamation) and runs without PYTHONPATH
+        subprocess.check_call([sys.executable, str(CPYAST), ac, bc, "-o", outpy], env=clean_env)
+        def_out = subprocess.check_output([sys.executable, "-I", outpy], cwd="/tmp", env=clean_env, text=True)
+        # Explicit --standalone (compatibility)
+        outpy_st = os.path.join(td, "ab_st.py")
+        subprocess.check_call([sys.executable, str(CPYAST), "--standalone", ac, bc, "-o", outpy_st], env=clean_env)
+        st_out = subprocess.check_output([sys.executable, "-I", outpy_st], cwd="/tmp", env=clean_env, text=True)
+        # Default stdout is also standalone
+        stdout_py = subprocess.check_output([sys.executable, str(CPYAST), ac, bc], env=clean_env, text=True)
+        outpy_so = os.path.join(td, "ab_so.py")
+        with open(outpy_so, "w", encoding="utf-8") as f:
+            f.write(stdout_py)
+        so_out = subprocess.check_output([sys.executable, "-I", outpy_so], cwd="/tmp", env=clean_env, text=True)
+        assert g_out == c_out == def_out == st_out == so_out, (
+            f"multifile/standalone mismatch: {g_out!r} vs {c_out!r} vs {def_out!r} vs {st_out!r} vs {so_out!r}"
+        )
+        # Explicit --use-rt imports external cpyast.rt instead of embedding runtime
+        outpy_rt = os.path.join(td, "ab_rt.py")
+        subprocess.check_call([sys.executable, str(CPYAST), "--use-rt", ac, bc, "-o", outpy_rt], env=clean_env)
+        rt_code = open(outpy_rt, encoding="utf-8").read()
+        assert "from cpyast.rt import" in rt_code and "standalone bundle" not in rt_code
+        rt_env = dict(clean_env, PYTHONPATH=str(CPYAST.parent))
+        rt_out = subprocess.check_output([sys.executable, outpy_rt], cwd="/tmp", env=rt_env, text=True)
+        assert rt_out == g_out
 
 
 def main() -> int:

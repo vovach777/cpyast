@@ -12,7 +12,7 @@ import sys
 import tempfile
 import traceback
 
-from cpyast.compile import CError, compile_c, compile_files
+from cpyast.compile import CError, compile_c, compile_files, make_standalone
 from cpyast.preprocess import PP, PreprocessError, preprocess
 from cpyast.rt import ABI_TRIPLET, RT, RTError, install
 
@@ -54,8 +54,9 @@ Preprocessor & diagnostics:
   -Wall, --pedantic, -Werror Accepted for compatibility
 
 Output style & modules:
-  --standalone              Embed runtime in generated Python file
-  --strip, --compact, --line-buffered, --indent=N, --use-rt
+  --standalone              Embed runtime in generated Python file (default, compatibility)
+  --use-rt                  Import external cpyast.rt instead of embedding runtime
+  --strip, --compact, --line-buffered, --indent=N
                             Accepted for CLI compatibility
   -c, --mod NAME, --emit-rt Reserved for separate module linking (not yet implemented)
 
@@ -130,7 +131,7 @@ def _cli(argv: list[str]) -> int:
     out: str | None = None
     src_name: str | None = None
     run = False
-    standalone = False
+    standalone = True  # Amalgamation (embedded cpyast.rt) by default; --use-rt disables
     trap = False
     asan = False  # Fast mode by default; -fsanitize=address / --asan enables checks
     preprocess_only = False
@@ -158,6 +159,8 @@ def _cli(argv: list[str]) -> int:
             run = True
         elif a == "--standalone":
             standalone = True
+        elif a == "--use-rt":
+            standalone = False
         elif a == "-E":
             preprocess_only = True
         elif a in ("-ftrapv", "--trap"):
@@ -197,7 +200,7 @@ def _cli(argv: list[str]) -> int:
                 sys.stderr.write(f"cpyast: error: invalid value for {opt_nm}: '{val}'\n")
                 return 2
             sys.stderr.write(f"cpyast: warning: {opt_nm} ignored (bytearray heap grows on demand)\n")
-        elif a in ("-Wall", "--pedantic", "-Werror", "--Werror", "--strip", "--compact", "--line-buffered", "--use-rt"):
+        elif a in ("-Wall", "--pedantic", "-Werror", "--Werror", "--strip", "--compact", "--line-buffered"):
             pass
         elif a.startswith("--indent="):
             val = a.split("=", 1)[1]
@@ -314,7 +317,7 @@ def _cli(argv: list[str]) -> int:
             trap=trap,
             asan=asan,
             float_eval=float_eval,
-            standalone=standalone,
+            standalone=False,
         )
     except CError as e:
         sys.stderr.write(str(e) + "\n")
@@ -322,10 +325,12 @@ def _cli(argv: list[str]) -> int:
 
     py_text = compiled.python
     py_mod = compiled.module
-    if opt_level >= 1 and not asan and not standalone:
+    if opt_level >= 1 and not asan:
         py_text, opt_mod = _apply_opt_passes(py_text, opt_level, no_inline)
         if opt_mod is not None:
             py_mod = opt_mod
+    if standalone:
+        py_text = make_standalone(py_text)
 
     if not run:
         if out:

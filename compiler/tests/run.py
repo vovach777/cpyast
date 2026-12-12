@@ -16,7 +16,7 @@ CPY = os.path.abspath(argv[0]) if argv else os.path.join(HERE, '..', 'cpyast.py'
 TIMEOUT = 120
 
 
-ENV_O = dict(os.environ, PYTHONPATH=os.path.dirname(CPY))  # -o output imports the cpyast runtime package
+ENV_O = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}  # -o output is standalone by default
 
 
 def run(cmd, stdin_path, env=None):
@@ -67,7 +67,7 @@ for c in cases:
     for v in variants:
         total += 1
         if v[0] == 'codegen':
-            r = subprocess.run([sys.executable, CPY, *c['flags'], c['src'], '-o', v[2]],
+            r = subprocess.run([sys.executable, CPY, '--use-rt', *c['flags'], c['src'], '-o', v[2]],
                                capture_output=True, cwd=HERE, stdin=subprocess.DEVNULL)
             bad = None
             if r.returncode != 0:
