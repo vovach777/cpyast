@@ -1,6 +1,6 @@
 """Прототип RFC «вынос типизированных view в преамбулу + расширяемые страницы кучи».
 
-Куча -- до 256 страниц, каждая -- анонимный mmap (MAP_PRIVATE, нули ленивые).
+Куча -- до 256 страниц, каждая -- bytearray (или анонимный mmap при USE_MMAP).
 Адрес = (номер страницы << PAGE_SHIFT) | смещение. NULL = 0: смещение 0
 страницы 0 не выдаётся. Объект всегда целиком внутри одной страницы.
 
@@ -27,8 +27,21 @@ _I32 = struct.Struct('<i')
 _ui, _pi = _I32.unpack_from, _I32.pack_into
 
 
+USE_MMAP = False    # песочницы эмулируют mmap -- по умолчанию bytearray
+
+
 def _new_mm(n):
-    return mmap.mmap(-1, n, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    if USE_MMAP:
+        return mmap.mmap(-1, n, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    return bytearray(n)
+
+
+def _grow(mm, n):
+    """Рост страницы на месте; BufferError, если на ней открыт view."""
+    if isinstance(mm, bytearray):
+        mm.extend(bytes(n - len(mm)))   # bytes(): без второй копии
+    else:
+        mm.resize(n)
 
 
 class Page:
@@ -73,7 +86,7 @@ class Heap:
         want = max(pg.top + sz, 2 * len(pg.mm))
         if want <= OFF_MASK:
             try:
-                pg.mm.resize(want)
+                _grow(pg.mm, want)
                 self.stats['resize'] += 1
                 off = pg.top
                 pg.top += sz

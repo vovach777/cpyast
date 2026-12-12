@@ -19,8 +19,8 @@ _I32 = struct.Struct('<i')
 _ui, _pi = _I32.unpack_from, _I32.pack_into
 
 N = 20000
-H = mmap.mmap(-1, 1 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)  # flat ABI
-heap = Heap()
+H = bytearray(1 << 20)  # flat ABI
+heap = Heap(base=4 << 20)
 pa = heap.malloc(4 * N)
 fa = 64
 
