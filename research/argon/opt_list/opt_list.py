@@ -606,6 +606,7 @@ def promote_lists_module(tree: ast.Module) -> tuple[int, list[str]]:
         scan_allocs(fname, fn.body)
 
     if not allocs:
+        eliminate_dead_functions(tree)
         return 0, []
 
     # Do not treat ftab_tables as regular pointer-to-list candidates (they are handled via ftab specialization)
@@ -818,6 +819,7 @@ def promote_lists_module(tree: ast.Module) -> tuple[int, list[str]]:
                     del promoted[dk]; changed = True
 
     if not promoted:
+        eliminate_dead_functions(tree)
         return 0, []
 
     # Collect which ftab_tables & fctn_vars actually need list-specialized clones
@@ -988,8 +990,245 @@ def promote_lists_module(tree: ast.Module) -> tuple[int, list[str]]:
         new_tree_body[entry_idx:entry_idx] = tab_lists_to_insert
 
     tree.body = new_tree_body
+    eliminate_dead_functions(tree)
     names = sorted(f"{sc}:{nm}({promoted[(sc, nm)][0]})" for sc, nm in promoted)
     return len(promoted), names
+
+
+
+
+def _is_pure_init_expr(e: ast.expr) -> bool:
+    if isinstance(e, (ast.Constant, ast.Name)):
+        return True
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.UAdd, ast.USub, ast.Invert)):
+        return _is_pure_init_expr(e.operand)
+    if isinstance(e, ast.BinOp) and isinstance(e.op, (ast.Add, ast.Sub, ast.Mult, ast.BitAnd, ast.BitOr, ast.BitXor)):
+        return _is_pure_init_expr(e.left) and _is_pure_init_expr(e.right)
+    if isinstance(e, ast.List):
+        return all(_is_pure_init_expr(x) for x in e.elts)
+    return False
+
+
+def eliminate_dead_functions(tree: ast.Module) -> list[str]:
+    """Remove unreachable functions, dead `_rt.reg_fn` entries, dead pure global tables, and unused `_FTAB`.
+
+    Keeps any function reachable from the module entry point (`_rt.run_main(...)`) or from
+    any live top-level initializer, including functions whose address is taken via `_rt.reg_fn(...)`
+    or stored into a live table/variable. If no `__main__` entry guard is present, preserves all
+    functions conservatively.
+    """
+    has_main_entry = False
+    for st in tree.body:
+        if (
+            isinstance(st, ast.If)
+            and isinstance(st.test, ast.Compare)
+            and isinstance(st.test.left, ast.Name)
+            and st.test.left.id == "__name__"
+        ):
+            has_main_entry = True
+            break
+    if not has_main_entry:
+        return []
+
+    funcs: dict[str, ast.FunctionDef] = {
+        st.name: st for st in tree.body if isinstance(st, ast.FunctionDef)
+    }
+
+    # Map `_FN_xxx = _rt.reg_fn(target)` statements
+    reg_fn_stmts: dict[str, tuple[ast.stmt, str | None]] = {}
+    reg_fn_stmt_ids: set[int] = set()
+    ftab_bind_ids: set[int] = set()
+
+    for st in tree.body:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            tname = st.targets[0].id
+            val = st.value
+            if (
+                isinstance(val, ast.Call)
+                and isinstance(val.func, ast.Attribute)
+                and isinstance(val.func.value, ast.Name)
+                and val.func.value.id == "_rt"
+                and val.func.attr == "reg_fn"
+                and val.args
+            ):
+                arg0 = val.args[0]
+                target_fn = arg0.id if isinstance(arg0, ast.Name) and arg0.id in funcs else None
+                reg_fn_stmts[tname] = (st, target_fn)
+                reg_fn_stmt_ids.add(id(st))
+            elif (
+                tname == "_FTAB"
+                and isinstance(val, ast.Attribute)
+                and isinstance(val.value, ast.Name)
+                and val.value.id == "_rt"
+                and val.attr == "_ftab"
+            ):
+                ftab_bind_ids.add(id(st))
+
+    # Identify pure top-level global tables/arrays (e.g. `v_md5_ff = _rt.arr(4, 'P')` + `_pQ(...)`,
+    # or `v_md5_ff__L = [f_f0__L, ...]`, or `v_arr = [0] * N` + `v_arr[i] = ...`) so that dead
+    # tables do not artificially keep dead `_FN_*` registrations and dead functions alive.
+    pure_global_stmts: dict[str, list[ast.stmt]] = {}
+    pure_global_stmt_ids: set[int] = set()
+    pure_global_candidates: set[str] = set()
+
+    for st in tree.body:
+        if isinstance(st, ast.FunctionDef) or id(st) in reg_fn_stmt_ids or id(st) in ftab_bind_ids:
+            continue
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            gname = st.targets[0].id
+            if gname.startswith("_"):
+                continue
+            val = st.value
+            is_arr_alloc = (
+                isinstance(val, ast.Call)
+                and isinstance(val.func, ast.Attribute)
+                and isinstance(val.func.value, ast.Name)
+                and val.func.value.id == "_rt"
+                and val.func.attr == "arr"
+                and len(val.args) == 2
+                and all(isinstance(a, ast.Constant) for a in val.args)
+            )
+            is_pure_list = (
+                (isinstance(val, ast.List) and _is_pure_init_expr(val))
+                or (
+                    isinstance(val, ast.BinOp)
+                    and isinstance(val.op, ast.Mult)
+                    and isinstance(val.left, ast.List)
+                    and _is_pure_init_expr(val.left)
+                    and isinstance(val.right, ast.Constant)
+                )
+            )
+            if is_arr_alloc or is_pure_list:
+                pure_global_candidates.add(gname)
+                pure_global_stmts.setdefault(gname, []).append(st)
+                pure_global_stmt_ids.add(id(st))
+
+    # Attach pure top-level element initializations (`_p*(_H, g + ..., v)` or `g[i] = v`)
+    for st in tree.body:
+        if isinstance(st, ast.FunctionDef) or id(st) in reg_fn_stmt_ids or id(st) in ftab_bind_ids or id(st) in pure_global_stmt_ids:
+            continue
+        if (
+            isinstance(st, ast.Expr)
+            and isinstance(st.value, ast.Call)
+            and isinstance(st.value.func, ast.Name)
+            and st.value.func.id in FMT_BY_P
+            and len(st.value.args) == 3
+            and isinstance(st.value.args[0], ast.Name)
+            and st.value.args[0].id == "_H"
+            and _is_pure_init_expr(st.value.args[2])
+        ):
+            _, es, _ = FMT_BY_P[st.value.func.id]
+            sp = _split_scaled(st.value.args[1], es)
+            if sp is not None and sp[0] in pure_global_candidates and _is_pure_init_expr(sp[1]):
+                pure_global_stmts[sp[0]].append(st)
+                pure_global_stmt_ids.add(id(st))
+                continue
+        if (
+            isinstance(st, ast.Assign)
+            and len(st.targets) == 1
+            and isinstance(st.targets[0], ast.Subscript)
+            and isinstance(st.targets[0].value, ast.Name)
+            and st.targets[0].value.id in pure_global_candidates
+            and isinstance(st.targets[0].slice, ast.expr)
+            and _is_pure_init_expr(st.targets[0].slice)
+            and _is_pure_init_expr(st.value)
+        ):
+            gname = st.targets[0].value.id
+            pure_global_stmts[gname].append(st)
+            pure_global_stmt_ids.add(id(st))
+            continue
+
+    def _collect_load_names(node: ast.AST) -> set[str]:
+        names: set[str] = set()
+        for n in ast.walk(node):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                names.add(n.id)
+        return names
+
+    live_funcs: set[str] = set()
+    live_reg_fns: set[str] = set()
+    live_globals: set[str] = set()
+    worklist: list[str] = []
+
+    def _mark_names(names: set[str]) -> None:
+        for nm in names:
+            if nm in funcs and nm not in live_funcs:
+                live_funcs.add(nm)
+                worklist.append(f"F:{nm}")
+            if nm in reg_fn_stmts and nm not in live_reg_fns:
+                live_reg_fns.add(nm)
+                worklist.append(f"R:{nm}")
+            if nm in pure_global_stmts and nm not in live_globals:
+                live_globals.add(nm)
+                worklist.append(f"G:{nm}")
+
+    # Seed reachability from all non-removable top-level statements (including `if __name__ == '__main__':`)
+    for st in tree.body:
+        if (
+            isinstance(st, ast.FunctionDef)
+            or id(st) in reg_fn_stmt_ids
+            or id(st) in ftab_bind_ids
+            or id(st) in pure_global_stmt_ids
+        ):
+            continue
+        _mark_names(_collect_load_names(st))
+
+    while worklist:
+        item = worklist.pop()
+        kind, nm = item.split(":", 1)
+        if kind == "F":
+            _mark_names(_collect_load_names(funcs[nm]))
+        elif kind == "R":
+            st, target_fn = reg_fn_stmts[nm]
+            _mark_names(_collect_load_names(st))
+            if target_fn is not None and target_fn not in live_funcs:
+                live_funcs.add(target_fn)
+                worklist.append(f"F:{target_fn}")
+        elif kind == "G":
+            for st in pure_global_stmts[nm]:
+                _mark_names(_collect_load_names(st))
+
+    dead_funcs = sorted(fn for fn in funcs if fn not in live_funcs)
+    dead_reg_ids = {id(st) for nm, (st, _) in reg_fn_stmts.items() if nm not in live_reg_fns}
+    dead_global_names = {g for g in pure_global_stmts if g not in live_globals}
+    dead_global_ids = {id(st) for g in dead_global_names for st in pure_global_stmts[g]}
+
+    # Filter tree.body
+    filtered: list[ast.stmt] = []
+    for st in tree.body:
+        if isinstance(st, ast.FunctionDef) and st.name not in live_funcs:
+            continue
+        if id(st) in dead_reg_ids or id(st) in dead_global_ids:
+            continue
+        filtered.append(st)
+
+    # Check if `_FTAB` is still referenced anywhere after pruning
+    ftab_used = any(
+        isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id == "_FTAB"
+        for st in filtered
+        if id(st) not in ftab_bind_ids
+        for n in ast.walk(st)
+    )
+    if not ftab_used and ftab_bind_ids:
+        filtered = [st for st in filtered if id(st) not in ftab_bind_ids]
+
+    # Remove dead global names from `global ...` declarations inside remaining functions
+    if dead_global_names:
+        for st in filtered:
+            if isinstance(st, ast.FunctionDef):
+                new_fn_body: list[ast.stmt] = []
+                for s in st.body:
+                    if isinstance(s, ast.Global):
+                        kept = [nm for nm in s.names if nm not in dead_global_names]
+                        if kept:
+                            s.names = kept
+                            new_fn_body.append(s)
+                    else:
+                        new_fn_body.append(s)
+                st.body = new_fn_body
+
+    tree.body = filtered
+    return dead_funcs
 
 
 def optimize_file(in_py: str, out_py: str, quiet: bool = False) -> dict[str, object]:
