@@ -5858,9 +5858,30 @@ def _mangle_tu_statics(tree: c_ast.FileAST, prefix: str) -> None:
                 walk(ext.init, [])
 
 
-def make_standalone(python_src: str) -> str:
+_COMPACT_RT_CACHE: str | None = None
+
+
+def make_standalone(python_src: str, *, compact: bool = False) -> str:
     """Embed cpyast/rt.py into a generated Python script so it runs without PYTHONPATH."""
+    global _COMPACT_RT_CACHE
     from pathlib import Path
+
+    if compact:
+        if _COMPACT_RT_CACHE is None:
+            from .compact import compact_python
+
+            raw_rt = Path(__file__).with_name("rt.py").read_text(encoding="utf-8")
+            _COMPACT_RT_CACHE = compact_python(raw_rt, is_runtime=True)
+        rt_src = _COMPACT_RT_CACHE
+        prelude = (
+            "import sys as _s,types as _t\n"
+            "if'cpyast.rt'not in _s.modules:\n"
+            " _m=_t.ModuleType('cpyast.rt')\n"
+            f" exec(compile({rt_src!r},'<cpyast.rt>','exec'),_m.__dict__)\n"
+            " _s.modules['cpyast.rt']=_m\n"
+            "del _s,_t\n"
+        )
+        return prelude + python_src
 
     rt_src = Path(__file__).with_name("rt.py").read_text(encoding="utf-8")
     prelude = (

@@ -56,7 +56,8 @@ Preprocessor & diagnostics:
 Output style & modules:
   --standalone              Embed runtime in generated Python file (default, compatibility)
   --use-rt                  Import external cpyast.rt instead of embedding runtime
-  --strip, --compact, --line-buffered, --indent=N
+  --compact                 Minify names by frequency, 1-space indent (incl. embedded runtime)
+  --strip, --line-buffered, --indent=N
                             Accepted for CLI compatibility
   -c, --mod NAME, --emit-rt Reserved for separate module linking (not yet implemented)
 
@@ -137,6 +138,7 @@ def _cli(argv: list[str]) -> int:
     src_name: str | None = None
     run = False
     standalone = True  # Amalgamation (embedded cpyast.rt) by default; --use-rt disables
+    compact = False
     trap = False
     asan = False  # Fast mode by default; -fsanitize=address / --asan enables checks
     preprocess_only = False
@@ -205,7 +207,9 @@ def _cli(argv: list[str]) -> int:
                 sys.stderr.write(f"cpyast: error: invalid value for {opt_nm}: '{val}'\n")
                 return 2
             sys.stderr.write(f"cpyast: warning: {opt_nm} ignored (bytearray heap grows on demand)\n")
-        elif a in ("-Wall", "--pedantic", "-Werror", "--Werror", "--strip", "--compact", "--line-buffered"):
+        elif a == "--compact":
+            compact = True
+        elif a in ("-Wall", "--pedantic", "-Werror", "--Werror", "--strip", "--line-buffered"):
             pass
         elif a.startswith("--indent="):
             val = a.split("=", 1)[1]
@@ -334,8 +338,14 @@ def _cli(argv: list[str]) -> int:
         py_text, opt_mod = _apply_opt_passes(py_text, opt_level, no_inline, static_fns=compiled.static_functions)
         if opt_mod is not None:
             py_mod = opt_mod
+    if compact:
+        from .compact import compact_python
+
+        pres = {compiled.main_py} if compiled.main_py else None
+        py_text = compact_python(py_text, preserve_globals=pres, is_runtime=False)
+        py_mod = ast.parse(py_text)
     if standalone:
-        py_text = make_standalone(py_text)
+        py_text = make_standalone(py_text, compact=compact)
 
     if not run:
         if out:
