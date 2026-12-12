@@ -54,7 +54,9 @@
   "src": "c/implicit_narrowing.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-ftrapv"
+  ],
   "standalone": false,
   "expect_err": "implicit signed narrowing",
   "expect_rc": "nonzero"
@@ -76,7 +78,9 @@
   "src": "c/int_landing_loop.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "does not fit",
   "expect_rc": "nonzero"
@@ -86,7 +90,9 @@
   "src": "c/int_landing_inc.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "does not fit",
   "expect_rc": "nonzero"
@@ -96,7 +102,9 @@
   "src": "c/int_landing_sum.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "does not fit",
   "expect_rc": "nonzero"
@@ -671,7 +679,9 @@
    "a"
   ],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "does not fit",
   "expect_rc": "nonzero"
@@ -683,7 +693,9 @@
    "a"
   ],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "does not fit",
   "expect_rc": "nonzero"
@@ -695,7 +707,9 @@
    "a"
   ],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "does not fit",
   "expect_rc": "nonzero"
@@ -707,7 +721,9 @@
    "a"
   ],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "does not fit",
   "expect_rc": "nonzero"
@@ -719,7 +735,9 @@
    "a"
   ],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "does not fit",
   "expect_rc": "nonzero"
@@ -941,7 +959,9 @@
   "src": "c/goto_h_trap_in_auto.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "does not fit",
   "expect_rc": "nonzero"
@@ -1217,7 +1237,9 @@
   "src": "c/uring_shift_count_u.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-ftrapv"
+  ],
   "standalone": false,
   "expect_err": "shift exponent",
   "expect_rc": "nonzero"
@@ -1227,7 +1249,9 @@
   "src": "c/uring_shift_count_s.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-ftrapv"
+  ],
   "standalone": false,
   "expect_err": "shift exponent",
   "expect_rc": "nonzero"
@@ -1237,7 +1261,9 @@
   "src": "c/uring_shift_count_neg.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-ftrapv"
+  ],
   "standalone": false,
   "expect_err": "shift exponent",
   "expect_rc": "nonzero"

@@ -75,8 +75,8 @@ PURE_RT_METHODS: frozenset[str] = frozenset({
     "strlen", "strcmp", "strncmp", "strchr", "strrchr", "strstr",
     "strcpy", "strncpy", "strcat", "strncat",
     "at", "fail", "to_u", "to_s", "settle", "wrap_s", "land_s", "narrow_s", "fit_s",
-    "add", "sub", "mul", "neg", "bnot", "band", "bor", "bxor", "cdiv", "cmod",
-    "f32", "f64", "fadd", "fsub", "fmul", "fdiv", "fcmp",
+    "add", "sub", "mul", "div", "mod", "neg", "bnot", "band", "bor", "bxor", "cdiv", "cmod",
+    "shl", "shr", "f32", "f64", "fadd", "fsub", "fmul", "fdiv", "fcmp",
     "psub", "pcmp", "free", "bf_rd", "bf_wr",
     "fgetc", "fputc", "getchar", "putchar", "fflush", "fseek", "ftell", "rewind",
     "feof", "ferror", "fclose", "exit",
@@ -85,6 +85,10 @@ PURE_RT_METHODS: frozenset[str] = frozenset({
     "sinh", "cosh", "tanh", "sqrt", "pow", "exp", "log", "log10",
     "floor", "ceil", "fabs", "fmod", "hypot", "ldexp", "frexp", "cbrt",
     "isnan", "isinf", "isfinite",
+    "m_sin", "m_cos", "m_tan", "m_asin", "m_acos", "m_atan", "m_atan2",
+    "m_sinh", "m_cosh", "m_tanh", "m_sqrt", "m_pow", "m_exp", "m_log", "m_log10",
+    "m_floor", "m_ceil", "m_fabs", "m_fmod", "m_hypot", "m_ldexp", "m_frexp", "m_cbrt",
+    "m_isnan", "m_isinf", "m_isfinite",
     "isspace", "isdigit", "isalpha", "isalnum", "isupper", "islower",
     "toupper", "tolower", "atoi", "atol", "strtol", "strtod", "rand", "srand",
 })
@@ -114,28 +118,48 @@ def _split_scaled(addr: ast.expr, es: int) -> tuple[str, ast.expr] | None:
     return None
 
 
-def _call_may_allocate(call: ast.Call, allocating_funcs: set[str], known_funcs: set[str]) -> bool:
+def _call_may_allocate(
+    call: ast.Call,
+    allocating_funcs: set[str],
+    known_funcs: set[str],
+    ftab_may_allocate: bool = True,
+    indirect_fn_vars: dict[str, set[str]] | None = None,
+) -> bool:
     fn = call.func
     if isinstance(fn, ast.Name):
         if fn.id in PURE_BUILTINS:
             return False
         if fn.id in known_funcs:
             return fn.id in allocating_funcs
+        if indirect_fn_vars and fn.id in indirect_fn_vars:
+            return any(t in allocating_funcs for t in indirect_fn_vars[fn.id])
         return True
     if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "_rt":
         return fn.attr not in PURE_RT_METHODS
+    if (
+        isinstance(fn, ast.Subscript)
+        and isinstance(fn.value, ast.Name)
+        and fn.value.id == "_FTAB"
+    ):
+        return ftab_may_allocate
     return True
 
 
-def _node_may_allocate(node: ast.AST, allocating_funcs: set[str], known_funcs: set[str]) -> bool:
+def _node_may_allocate(
+    node: ast.AST,
+    allocating_funcs: set[str],
+    known_funcs: set[str],
+    ftab_may_allocate: bool = True,
+    indirect_fn_vars: dict[str, set[str]] | None = None,
+) -> bool:
     for n in ast.walk(node):
-        if isinstance(n, ast.Call) and _call_may_allocate(n, allocating_funcs, known_funcs):
+        if isinstance(n, ast.Call) and _call_may_allocate(n, allocating_funcs, known_funcs, ftab_may_allocate, indirect_fn_vars):
             return True
     return False
 
 
-def compute_allocating_funcs(tree: ast.Module) -> tuple[set[str], set[str], dict[str, set[str]]]:
-    """Return (allocating_funcs, known_funcs, fn_written_globals)."""
+def compute_allocating_funcs(tree: ast.Module) -> tuple[set[str], set[str], dict[str, set[str]], bool]:
+    """Return (allocating_funcs, known_funcs, fn_written_globals, ftab_may_allocate)."""
     funcs: dict[str, ast.FunctionDef] = {
         s.name: s for s in tree.body if isinstance(s, ast.FunctionDef)
     }
@@ -143,6 +167,23 @@ def compute_allocating_funcs(tree: ast.Module) -> tuple[set[str], set[str], dict
     allocating: set[str] = set()
     callees: dict[str, set[str]] = {k: set() for k in funcs}
     written_globals: dict[str, set[str]] = {k: set() for k in funcs}
+
+    registered_fns: set[str] = set()
+    ftab_has_unknown = False
+    for n in ast.walk(tree):
+        if (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "_rt"
+            and n.func.attr == "reg_fn"
+            and n.args
+        ):
+            arg = n.args[0]
+            if isinstance(arg, ast.Name) and arg.id in known:
+                registered_fns.add(arg.id)
+            else:
+                ftab_has_unknown = True
 
     for fname, fn in funcs.items():
         declared_g: set[str] = set()
@@ -162,6 +203,11 @@ def compute_allocating_funcs(tree: ast.Module) -> tuple[set[str], set[str], dict
                 elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "_rt":
                     if f.attr not in PURE_RT_METHODS:
                         allocating.add(fname)
+                elif isinstance(f, ast.Subscript) and isinstance(f.value, ast.Name) and f.value.id == "_FTAB":
+                    if ftab_has_unknown:
+                        allocating.add(fname)
+                    else:
+                        callees[fname].update(registered_fns)
                 else:
                     allocating.add(fname)
 
@@ -180,10 +226,34 @@ def compute_allocating_funcs(tree: ast.Module) -> tuple[set[str], set[str], dict
                     written_globals[fname].update(diff)
                     changed = True
 
-    return allocating, known, written_globals
+    fn_list_tables: dict[str, set[str]] = {}
+    for s in tree.body:
+        if (
+            isinstance(s, ast.Assign)
+            and len(s.targets) == 1
+            and isinstance(s.targets[0], ast.Name)
+            and isinstance(s.value, ast.List)
+            and s.value.elts
+            and all(isinstance(e, ast.Name) and e.id in known for e in s.value.elts)
+        ):
+            fn_list_tables[s.targets[0].id] = {e.id for e in s.value.elts if isinstance(e, ast.Name)}
+
+    ftab_may_alloc = ftab_has_unknown or any(f in allocating for f in registered_fns)
+    ftab_written: set[str] | None = None
+    if not ftab_has_unknown:
+        ftab_written = set()
+        for f in registered_fns:
+            ftab_written.update(written_globals.get(f, ()))
+    return allocating, known, written_globals, ftab_may_alloc, ftab_written, fn_list_tables
 
 
-def _modified_vars_in_node(node: ast.AST, fn_written_globals: dict[str, set[str]], known_funcs: set[str]) -> set[str]:
+def _modified_vars_in_node(
+    node: ast.AST,
+    fn_written_globals: dict[str, set[str]],
+    known_funcs: set[str],
+    ftab_written_globals: set[str] | None = None,
+    indirect_fn_vars: dict[str, set[str]] | None = None,
+) -> set[str]:
     mods: set[str] = set()
     for n in ast.walk(node):
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
@@ -191,6 +261,16 @@ def _modified_vars_in_node(node: ast.AST, fn_written_globals: dict[str, set[str]
         elif isinstance(n, ast.Call):
             if isinstance(n.func, ast.Name) and n.func.id in known_funcs:
                 mods.update(fn_written_globals[n.func.id])
+            elif isinstance(n.func, ast.Name) and indirect_fn_vars and n.func.id in indirect_fn_vars:
+                for t in indirect_fn_vars[n.func.id]:
+                    mods.update(fn_written_globals.get(t, ()))
+            elif (
+                isinstance(n.func, ast.Subscript)
+                and isinstance(n.func.value, ast.Name)
+                and n.func.value.id == "_FTAB"
+                and ftab_written_globals is not None
+            ):
+                mods.update(ftab_written_globals)
             elif not (isinstance(n.func, ast.Name) and n.func.id in PURE_BUILTINS) and not (
                 isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
                 and n.func.value.id == "_rt" and n.func.attr in PURE_RT_METHODS
@@ -223,16 +303,41 @@ def hoist_views_in_func(
     known_funcs: set[str],
     fn_written_globals: dict[str, set[str]],
     mod_globals: set[str],
+    ftab_may_allocate: bool = True,
+    ftab_written_globals: set[str] | None = None,
+    fn_list_tables: dict[str, set[str]] | None = None,
 ) -> tuple[int, int]:
     """Hoist loop-invariant typed HEAP views in fn. Returns (hoisted_views, reloads_inserted)."""
     vid = [0]
     total_hoisted = [0]
     total_reloads = [0]
 
+    # Collect local variables only assigned None or fn_list_tables[tab][idx]
+    indirect_fn_vars: dict[str, set[str]] = {}
+    if fn_list_tables:
+        var_targets: dict[str, set[str]] = {}
+        var_bad: set[str] = set()
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                nm = n.targets[0].id
+                if isinstance(n.value, ast.Constant) and n.value.value is None:
+                    continue
+                if (
+                    isinstance(n.value, ast.Subscript)
+                    and isinstance(n.value.value, ast.Name)
+                    and n.value.value.id in fn_list_tables
+                ):
+                    var_targets.setdefault(nm, set()).update(fn_list_tables[n.value.value.id])
+                    continue
+                var_bad.add(nm)
+        for nm, tgts in var_targets.items():
+            if nm not in var_bad:
+                indirect_fn_vars[nm] = tgts
+
     def process_loop(loop: ast.For | ast.While) -> list[ast.stmt]:
         # First recurse into nested loops inside body/orelse?
         # Better: hoist at outermost loop where base is invariant!
-        mods = _modified_vars_in_node(loop, fn_written_globals, known_funcs)
+        mods = _modified_vars_in_node(loop, fn_written_globals, known_funcs, ftab_written_globals, indirect_fn_vars)
         unknown_global_mod = "*" in mods
 
         def is_invariant(base_name: str) -> bool:
@@ -284,18 +389,18 @@ def hoist_views_in_func(
             for st in stmts:
                 if isinstance(st, (ast.If, ast.While, ast.For)):
                     if isinstance(st, (ast.If, ast.While)):
-                        if not _node_may_allocate(st.test, allocating_funcs, known_funcs):
+                        if not _node_may_allocate(st.test, allocating_funcs, known_funcs, ftab_may_allocate, indirect_fn_vars):
                             scan_expr_for_views(st.test)
                     elif isinstance(st, ast.For):
-                        if not _node_may_allocate(st.iter, allocating_funcs, known_funcs):
+                        if not _node_may_allocate(st.iter, allocating_funcs, known_funcs, ftab_may_allocate, indirect_fn_vars):
                             scan_expr_for_views(st.iter)
                     scan_stmts(st.body)
                     scan_stmts(st.orelse)
                 else:
-                    if not _node_may_allocate(st, allocating_funcs, known_funcs):
+                    if not _node_may_allocate(st, allocating_funcs, known_funcs, ftab_may_allocate, indirect_fn_vars):
                         scan_expr_for_views(st)
 
-        if isinstance(loop, ast.While) and not _node_may_allocate(loop.test, allocating_funcs, known_funcs):
+        if isinstance(loop, ast.While) and not _node_may_allocate(loop.test, allocating_funcs, known_funcs, ftab_may_allocate, indirect_fn_vars):
             scan_expr_for_views(loop.test)
         scan_stmts(loop.body)
 
@@ -319,6 +424,25 @@ def hoist_views_in_func(
         def make_all_reloads() -> list[ast.stmt]:
             total_reloads[0] += len(needed_views)
             return [_make_reload_stmt(vvar, vreg, bname, sz) for (bname, vreg, sz, _), vvar in needed_views.items()]
+
+        unsigned_view_masks: dict[str, int] = {}
+        _uvm = {"_VB": 0xFF, "_VH": 0xFFFF, "_VI": 0xFFFFFFFF, "_VQ": 0xFFFFFFFFFFFFFFFF}
+        for (_, vreg, _, _), vvar in needed_views.items():
+            if vreg in _uvm:
+                unsigned_view_masks[vvar] = _uvm[vreg]
+
+        def _needs_mask(val_expr: ast.expr, mask: int) -> bool:
+            if isinstance(val_expr, ast.Constant) and isinstance(val_expr.value, int):
+                return not (0 <= val_expr.value <= mask)
+            if isinstance(val_expr, ast.BinOp) and isinstance(val_expr.op, ast.BitAnd):
+                for side in (val_expr.left, val_expr.right):
+                    if isinstance(side, ast.Constant) and isinstance(side.value, int) and 0 <= side.value <= mask:
+                        return False
+            if isinstance(val_expr, ast.Subscript) and isinstance(val_expr.value, ast.Name):
+                vm = unsigned_view_masks.get(val_expr.value.id)
+                if vm is not None and vm <= mask:
+                    return False
+            return True
 
         class ViewRewriter(ast.NodeTransformer):
             def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
@@ -355,7 +479,7 @@ def hoist_views_in_func(
                             vvar = needed_views[key]
                             bvar = sp[0] if sz == 1 else needed_bases[(sp[0], sh)]
                             val_expr = node.value.args[2]
-                            if mask is not None:
+                            if mask is not None and _needs_mask(val_expr, mask):
                                 val_expr = ast.BinOp(left=val_expr, op=ast.BitAnd(), right=ast.Constant(mask))
                             return ast.Assign(
                                 targets=[ast.Subscript(
@@ -373,7 +497,7 @@ def hoist_views_in_func(
             out: list[ast.stmt] = []
             for st in stmts:
                 if isinstance(st, ast.If):
-                    test_alloc = _node_may_allocate(st.test, allocating_funcs, known_funcs)
+                    test_alloc = _node_may_allocate(st.test, allocating_funcs, known_funcs, ftab_may_allocate, indirect_fn_vars)
                     if not test_alloc:
                         st.test = rw.visit(st.test)
                     st.body = rewrite_and_reload(st.body)
@@ -383,7 +507,7 @@ def hoist_views_in_func(
                         st.orelse = make_all_reloads() + st.orelse
                     out.append(st)
                 elif isinstance(st, ast.While):
-                    test_alloc = _node_may_allocate(st.test, allocating_funcs, known_funcs)
+                    test_alloc = _node_may_allocate(st.test, allocating_funcs, known_funcs, ftab_may_allocate, indirect_fn_vars)
                     if not test_alloc:
                         st.test = rw.visit(st.test)
                     st.body = rewrite_and_reload(st.body)
@@ -394,7 +518,7 @@ def hoist_views_in_func(
                     if test_alloc:
                         out.extend(make_all_reloads())
                 elif isinstance(st, ast.For):
-                    iter_alloc = _node_may_allocate(st.iter, allocating_funcs, known_funcs)
+                    iter_alloc = _node_may_allocate(st.iter, allocating_funcs, known_funcs, ftab_may_allocate, indirect_fn_vars)
                     if not iter_alloc:
                         st.iter = rw.visit(st.iter)
                     st.body = rewrite_and_reload(st.body)
@@ -403,7 +527,7 @@ def hoist_views_in_func(
                     if iter_alloc:
                         out.extend(make_all_reloads())
                 else:
-                    st_alloc = _node_may_allocate(st, allocating_funcs, known_funcs)
+                    st_alloc = _node_may_allocate(st, allocating_funcs, known_funcs, ftab_may_allocate, indirect_fn_vars)
                     if not st_alloc:
                         st = rw.visit(st)
                     out.append(st)
@@ -411,7 +535,7 @@ def hoist_views_in_func(
                         out.extend(make_all_reloads())
             return out
 
-        loop_test_alloc = isinstance(loop, ast.While) and _node_may_allocate(loop.test, allocating_funcs, known_funcs)
+        loop_test_alloc = isinstance(loop, ast.While) and _node_may_allocate(loop.test, allocating_funcs, known_funcs, ftab_may_allocate, indirect_fn_vars)
         if isinstance(loop, ast.While) and not loop_test_alloc:
             loop.test = rw.visit(loop.test)
         loop.body = rewrite_and_reload(loop.body)
@@ -474,12 +598,17 @@ def optimize_file(in_py: str, out_py: str, quiet: bool = False) -> dict[str, int
                         if isinstance(e, ast.Name):
                             mod_globals.add(e.id)
 
-    allocating, known, written_globals = compute_allocating_funcs(tree)
+    allocating, known, written_globals, ftab_may_alloc, ftab_written, fn_list_tables = compute_allocating_funcs(tree)
     total_hoisted = 0
     total_reloads = 0
     for s in tree.body:
         if isinstance(s, ast.FunctionDef):
-            h, r = hoist_views_in_func(s, allocating, known, written_globals, mod_globals)
+            h, r = hoist_views_in_func(
+                s, allocating, known, written_globals, mod_globals,
+                ftab_may_allocate=ftab_may_alloc,
+                ftab_written_globals=ftab_written,
+                fn_list_tables=fn_list_tables,
+            )
             total_hoisted += h
             total_reloads += r
 

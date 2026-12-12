@@ -678,10 +678,22 @@ class Compiler:
     def _mem_wr_stmt(self, addr: ast.expr, ty: Ty, value: ast.expr) -> ast.stmt:
         fmt = self._mem_fmt(ty)
         if not self.asan:
-            if fmt == "B":
+            if fmt in ("B", "b"):
+                if (
+                    fmt == "b"
+                    and isinstance(value, ast.Call)
+                    and isinstance(value.func, ast.Attribute)
+                    and isinstance(value.func.value, ast.Name)
+                    and value.func.value.id == "_rt"
+                    and value.func.attr == "wrap_s"
+                    and len(value.args) == 2
+                    and isinstance(value.args[1], ast.Constant)
+                    and value.args[1].value == 8
+                ):
+                    value = value.args[0]
                 return ast.Assign(
                     targets=[ast.Subscript(value=self.nm("_H"), slice=addr, ctx=ast.Store())],
-                    value=ast.BinOp(left=value, op=ast.BitAnd(), right=self.const(255)),
+                    value=self.mask_n(value, 8),
                 )
             pfn = self._STRUCT_P[fmt]
             return ast.Expr(value=ast.Call(func=self.nm(pfn), args=[self.nm("_H"), addr, value], keywords=[]))
@@ -1369,6 +1381,16 @@ class Compiler:
             c = self._mask_const(expr)
             if c is not None:
                 return self._signed_bits(c)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
+            c = self._const_int(expr.right)
+            if c is not None and c > 0:
+                return self._signed_bits(c - 1)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
+            if self._expr_nonneg(expr.operand):
+                return self.value_bits(expr.operand)
+            vb = self.value_bits(expr.operand)
+            if vb is not None and vb <= 120:
+                return vb + 1
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
             a = self.value_bits(expr.left)
             b = self.value_bits(expr.right)
@@ -1786,6 +1808,8 @@ class Compiler:
                     return expr
                 if explicit:
                     return self.rt("wrap_s", [expr, self.const(dst.bits)])
+                if not (self.trap or self.asan):
+                    return expr
                 return self.rt("narrow_s", [expr, self.const(dst.bits), self.const(dst.pretty())])
             return expr
         if src.signed and not dst.signed:
@@ -2090,6 +2114,8 @@ class Compiler:
             return self.mask_n(value, 1)
         if not ty.signed:
             return self.mask_n(value, ty.bits)
+        if not (self.trap or self.asan):
+            return value
         if self.known_fit(value, ty.bits):
             return value
         lo = -(1 << (ty.bits - 1))
@@ -2377,7 +2403,7 @@ class Compiler:
         if self.trap:
             method = "shl" if op == "<<" else "shr"
             return self.rt(method, [ae, be, self.const(int(at.signed)), self.const(at.bits)]), at
-        if cv is None:
+        if self.asan and cv is None:
             be = self._check_shift_count(be, at.bits)
         if op == ">>":
             left = ae if at.signed else self.mask_n(ae, at.bits)
@@ -2465,6 +2491,46 @@ class Compiler:
             )
         if op == "%":
             if ty.signed:
+                if bv is not None and bv > 0:
+                    is_pow2 = (bv & (bv - 1)) == 0
+                    if self._expr_nonneg(ae):
+                        if is_pow2:
+                            return ast.BinOp(left=ae, op=ast.BitAnd(), right=self.const(bv - 1))
+                        return ast.BinOp(left=ae, op=ast.Mod(), right=self.const(bv))
+                    if isinstance(ae, ast.Name):
+                        ref = self.nm(ae.id)
+                        test_lhs: ast.expr = self.nm(ae.id)
+                    else:
+                        t = self.tmp()
+                        ref = self.nm(t)
+                        test_lhs = self.walrus(t, ae)
+                    if is_pow2:
+                        m = self.const(bv - 1)
+                        pos = ast.BinOp(left=ref, op=ast.BitAnd(), right=m)
+                        neg = ast.UnaryOp(
+                            op=ast.USub(),
+                            operand=ast.BinOp(
+                                left=ast.UnaryOp(op=ast.USub(), operand=self.nm(ref.id)),
+                                op=ast.BitAnd(),
+                                right=self.const(bv - 1),
+                            ),
+                        )
+                    else:
+                        c = self.const(bv)
+                        pos = ast.BinOp(left=ref, op=ast.Mod(), right=c)
+                        neg = ast.UnaryOp(
+                            op=ast.USub(),
+                            operand=ast.BinOp(
+                                left=ast.UnaryOp(op=ast.USub(), operand=self.nm(ref.id)),
+                                op=ast.Mod(),
+                                right=self.const(bv),
+                            ),
+                        )
+                    return ast.IfExp(
+                        test=ast.Compare(left=test_lhs, ops=[ast.GtE()], comparators=[self.const(0)]),
+                        body=pos,
+                        orelse=neg,
+                    )
                 return self.rt("mod", [ae, be, self.const(1), self.const(ty.bits)])
             return ast.BinOp(
                 left=self.mask_n(ae, ty.bits),
@@ -3847,6 +3913,31 @@ class Compiler:
             self.nonneg.add(py)
         self.range_bits[py] = ty.bits if ty.signed else ty.bits + 1
         self.fit_bits[py] = ty.bits
+        start_c = self._try_const(rhs)
+        stop_c = self._const_int(stop)
+        if (
+            start_c is not None
+            and stop_c is not None
+            and ((step > 0 and start_c < stop_c) or (step < 0 and start_c > stop_c))
+        ):
+            if step == 1 and start_c == 0:
+                args = [self.const(stop_c)]
+            elif step == 1:
+                args = [self.const(start_c), self.const(stop_c)]
+            else:
+                args = [self.const(start_c), self.const(stop_c), self.const(step)]
+            loop = ast.For(
+                target=self.nm(py, ast.Store()),
+                iter=ast.Call(func=self.nm("range"), args=args, keywords=[]),
+                body=body,
+                orelse=[
+                    ast.Assign(
+                        targets=[self.nm(py, ast.Store())],
+                        value=ast.BinOp(left=self.nm(py), op=ast.Add(), right=self.const(step)),
+                    )
+                ],
+            )
+            return setup + [loop]
         ae, be2, cty = self.uac(self.nm(py), ty, be, bt)
         test = self.as_bool(self.apply_bin(cond.op, ae, be2, cty), self.INT)
         args = [self.nm(py), stop] if step == 1 else [self.nm(py), stop, self.const(step)]
@@ -3878,6 +3969,16 @@ class Compiler:
         ranged = self._gen_range_for(node)
         if ranged is not None:
             self.pop()
+            # If _gen_range_for folded a constant start into range(...) directly, drop the redundant pre-init.
+            if (
+                len(pre) == 1
+                and isinstance(pre[0], ast.Expr)
+                and isinstance(pre[0].value, ast.NamedExpr)
+                and isinstance(ranged[-1], ast.For)
+                and isinstance(ranged[-1].target, ast.Name)
+                and pre[0].value.target.id == ranged[-1].target.id
+            ):
+                return ranged
             return pre + ranged
         # Init ran once. Everything the condition, body, or step writes is loop-carried.
         self._saturate_loop(node.cond, node.next, node.stmt)
@@ -4298,7 +4399,17 @@ class Compiler:
                 # already registered; ignore empty
                 if not isinstance(ext, (c_ast.Decl, c_ast.FuncDef)):
                     pass
-        body = self._preamble_rt() + self._preamble_float() + [self._preamble_lmap()] + self.funcs_ast + self._preamble_ftab() + self.inits
+        for _fn in self.funcs_ast:
+            if isinstance(_fn, ast.FunctionDef):
+                self._trim_dead_for_else(_fn)
+        rest = self.funcs_ast + self._preamble_ftab() + self.inits
+        used_names: set[str] = set()
+        for _st in rest:
+            for _n in ast.walk(_st):
+                if isinstance(_n, ast.Name) and isinstance(_n.ctx, ast.Load):
+                    used_names.add(_n.id)
+        lmap_stmts = [self._preamble_lmap()] if (self.asan or self.trap) else []
+        body = self._preamble_rt(used_names) + self._preamble_float(used_names) + lmap_stmts + rest
         if self.main_py is not None:
             body.append(self._preamble_entry())
         if not self.funcs_ast and not self.inits:
@@ -4307,7 +4418,59 @@ class Compiler:
         ast.fix_missing_locations(mod)
         return mod
 
-    def _preamble_rt(self) -> list[ast.stmt]:
+    @staticmethod
+    def _trim_dead_for_else(fn: ast.FunctionDef) -> None:
+        """Drop `else: iv = iv + step` on `for iv in range(...)` when `iv` is definitely dead afterwards."""
+        def _is_range_else(st: ast.stmt) -> str | None:
+            if (
+                isinstance(st, ast.For)
+                and isinstance(st.target, ast.Name)
+                and len(st.orelse) == 1
+                and isinstance(st.orelse[0], ast.Assign)
+                and len(st.orelse[0].targets) == 1
+                and isinstance(st.orelse[0].targets[0], ast.Name)
+                and st.orelse[0].targets[0].id == st.target.id
+            ):
+                return st.target.id
+            return None
+
+        def _may_read_before_write(stmts: list[ast.stmt], var: str) -> bool:
+            for s in stmts:
+                # Plain overwrite `var = expr` where rhs does not read var kills var
+                if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) and s.targets[0].id == var:
+                    if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id == var for n in ast.walk(s.value)):
+                        return True
+                    return False
+                # `for var in range(...)` where iter doesn't read var kills var
+                if isinstance(s, ast.For) and isinstance(s.target, ast.Name) and s.target.id == var:
+                    if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id == var for n in ast.walk(s.iter)):
+                        return True
+                    return False
+                if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id == var for n in ast.walk(s)):
+                    return True
+            return False
+
+        def _walk_block(stmts: list[ast.stmt], outer_tail: list[ast.stmt], in_loop: bool) -> None:
+            for i, s in enumerate(stmts):
+                tail = stmts[i + 1:] + outer_tail
+                iv = _is_range_else(s)
+                if iv is not None:
+                    if not in_loop:
+                        if not _may_read_before_write(tail, iv):
+                            s.orelse = []
+                    else:
+                        if not _may_read_before_write(tail, iv) and not _may_read_before_write(stmts[:i], iv):
+                            s.orelse = []
+                child_in_loop = in_loop or isinstance(s, (ast.For, ast.While))
+                child_tail = tail if not isinstance(s, (ast.For, ast.While)) else (stmts[i:] + outer_tail)
+                for attr in ("body", "orelse", "finalbody"):
+                    sub = getattr(s, attr, None)
+                    if isinstance(sub, list) and sub:
+                        _walk_block(sub, child_tail, child_in_loop)
+
+        _walk_block(fn.body, [], False)
+
+    def _preamble_rt(self, used_names: set[str] | None = None) -> list[ast.stmt]:
         """Bind _rt from the process cache, or install a fresh one.
 
         `python3 out.py` has no injected runtime. `cpyast --run` puts one in
@@ -4368,24 +4531,26 @@ class Compiler:
             "_ri", "_wi", "_rI", "_wI", "_rq", "_wq", "_rQ", "_wQ",
             "_rf", "_wf", "_rF", "_wF",
         ]
-        got.append(
-            ast.Assign(
-                targets=[ast.Tuple(elts=[self.nm(n, ast.Store()) for n in mem_names], ctx=ast.Store())],
-                value=self.rt("mem_ops", []),
+        if used_names is None or any(n in used_names for n in mem_names):
+            got.append(
+                ast.Assign(
+                    targets=[ast.Tuple(elts=[self.nm(n, ast.Store()) for n in mem_names], ctx=ast.Store())],
+                    value=self.rt("mem_ops", []),
+                )
             )
-        )
         if not self.asan:
             s_names = [
                 "_H", "_ub", "_pb", "_uh", "_ph", "_uH", "_pH",
                 "_ui", "_pi", "_uI", "_pI", "_uq", "_pq", "_uQ", "_pQ",
                 "_uf", "_pf", "_uF", "_pF",
             ]
-            got.append(
-                ast.Assign(
-                    targets=[ast.Tuple(elts=[self.nm(n, ast.Store()) for n in s_names], ctx=ast.Store())],
-                    value=self.rt("struct_ops", []),
+            if used_names is None or any(n in used_names for n in s_names):
+                got.append(
+                    ast.Assign(
+                        targets=[ast.Tuple(elts=[self.nm(n, ast.Store()) for n in s_names], ctx=ast.Store())],
+                        value=self.rt("struct_ops", []),
+                    )
                 )
-            )
         if self.uses_ftab:
             got.append(
                 ast.Assign(
@@ -4408,28 +4573,36 @@ class Compiler:
             )
         return stmts
 
-    def _preamble_float(self) -> list[ast.stmt]:
+    def _preamble_float(self, used_names: set[str] | None = None) -> list[ast.stmt]:
         if not self.uses_float:
             return []
-        self.used_py.add("_f32")
-        self.used_py.add("_fdiv32")
-        sel = ast.Assign(
-            targets=[self.nm("_f32", ast.Store())],
-            value=self.rt("select_f32", []),
-        )
-        fdiv = ast.Assign(
-            targets=[self.nm("_fdiv32", ast.Store())],
-            value=self.rt("select_fdiv32", []),
-        )
-        consts: list[ast.stmt] = []
+        out: list[ast.stmt] = []
+        need_f32 = used_names is None or "_f32" in used_names or bool(self.f32_hoist)
+        need_fdiv32 = used_names is None or "_fdiv32" in used_names
+        if need_f32:
+            self.used_py.add("_f32")
+            out.append(
+                ast.Assign(
+                    targets=[self.nm("_f32", ast.Store())],
+                    value=self.rt("select_f32", []),
+                )
+            )
+        if need_fdiv32:
+            self.used_py.add("_fdiv32")
+            out.append(
+                ast.Assign(
+                    targets=[self.nm("_fdiv32", ast.Store())],
+                    value=self.rt("select_fdiv32", []),
+                )
+            )
         for (_rounded, spelling), name in self.f32_hoist.items():
             call: ast.expr = ast.Call(
                 func=self.nm("_f32"),
                 args=[self._py_num(spelling)],
                 keywords=[],
             )
-            consts.append(ast.Assign(targets=[self.nm(name, ast.Store())], value=call))
-        return [sel, fdiv, *consts]
+            out.append(ast.Assign(targets=[self.nm(name, ast.Store())], value=call))
+        return out
 
     def _preamble_entry(self) -> ast.stmt:
         call = ast.Call(
