@@ -277,10 +277,11 @@ class RT:
             self._init_heap()
         if need <= self._hcap:
             return
-        d = need - self._hcap
+        new_cap = max(need, self._hcap + (self._hcap >> 1))
+        d = new_cap - self._hcap
         self._release_views()
         self.HEAP.extend(bytes(d))
-        self._hcap = need
+        self._hcap = new_cap
         self._build_views()
 
     def view_ops(self) -> tuple | None:
