@@ -178,7 +178,7 @@ def _uses_or_returns_ptr(fn: ast.FunctionDef) -> bool:
     return False
 
 
-def _rename_locals(fn: ast.FunctionDef, prefix: str, globals_set: set[str]) -> tuple[list[str], list[ast.stmt]]:
+def _rename_locals(fn: ast.FunctionDef, prefix: str, globals_set: set[str]) -> tuple[list[str], list[ast.stmt], set[str]]:
     """Return (renamed_param_names, cloned_body) with all local vars renamed."""
     body = copy.deepcopy(fn.body)
     declared_globals: set[str] = set()
@@ -209,7 +209,7 @@ def _rename_locals(fn: ast.FunctionDef, prefix: str, globals_set: set[str]) -> t
 
     ren = Renamer()
     new_body = [ren.visit(s) for s in cleaned_body]
-    return [rename_map[p] for p in params], new_body
+    return [rename_map[p] for p in params], new_body, declared_globals
 
 
 def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[ast.Module, list[str]]:
@@ -377,7 +377,8 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[a
         callee = funcs[cname]
         il_id[0] += 1
         prefix = f"_i{il_id[0]}_"
-        pnames, cbody = _rename_locals(callee, prefix, mod_globals)
+        pnames, cbody, callee_decl_globals = _rename_locals(callee, prefix, mod_globals)
+        caller_globals.update(callee_decl_globals)
         caller_globals.update(fn_globals[cname])
         res: list[ast.stmt] = []
         for pn, arg in zip(pnames, args):
@@ -526,6 +527,7 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None) -> tuple[a
                             break
                     if not inserted:
                         s.body.insert(0, ast.Global(names=extra_g))
+                    fn_globals[s.name] = set(cg)
             new_body.append(s)
         else:
             new_body.append(s)

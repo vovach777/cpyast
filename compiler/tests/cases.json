@@ -1373,5 +1373,17 @@
   "standalone": true,
   "expect_out": "c/palic89_codec_c_extreme_80x80.out",
   "expect_rc": 0
+ },
+ {
+  "name": "inline_global_write",
+  "src": "c/inline_global_write.c",
+  "args": [],
+  "stdin": null,
+  "flags": [
+   "-O2"
+  ],
+  "standalone": false,
+  "expect_out": "c/inline_global_write.out",
+  "expect_rc": 0
  }
 ]
