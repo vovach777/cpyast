@@ -48,7 +48,7 @@ run_palic89() {
     python3 "$TMP_DIR/${t}_views.py" > "$TMP_DIR/${t}_views.out"
     cmp "$TMP_DIR/${t}_gcc.out" "$TMP_DIR/${t}_views.out"
 
-    python3 "$CPYAST" "$src" -o "$TMP_DIR/${t}_asan.py"
+    python3 "$CPYAST" -fsanitize=address "$src" -o "$TMP_DIR/${t}_asan.py"
     python3 "$TMP_DIR/${t}_asan.py" > "$TMP_DIR/${t}_asan.out"
     cmp "$TMP_DIR/${t}_gcc.out" "$TMP_DIR/${t}_asan.out"
 
@@ -58,7 +58,7 @@ run_palic89() {
   echo "=== [2/5] Build gcc reference and compile palic89 variants ==="
   gcc -O2 -Wall -Wextra -o "$TMP_DIR/palic89_gcc" "$PALIC_C"
   python3 "$CPYAST" --no-asan "$PALIC_C" -o "$TMP_DIR/palic89_flat_noasan.py"
-  python3 "$CPYAST" "$PALIC_C" -o "$TMP_DIR/palic89_flat_asan.py"
+  python3 "$CPYAST" -fsanitize=address "$PALIC_C" -o "$TMP_DIR/palic89_flat_asan.py"
   python3 "$OPT_VIEWS" "$TMP_DIR/palic89_flat_noasan.py" "$TMP_DIR/palic89_views.py"
   python3 "$OPT_LIST" "$TMP_DIR/palic89_flat_noasan.py" "$TMP_DIR/palic89_opt_list.py"
   python3 "$OPT_VIEWS" "$TMP_DIR/palic89_opt_list.py" "$TMP_DIR/palic89_both.py"
@@ -234,7 +234,7 @@ testable = []
 
 for c in cases:
     name = c["name"]
-    flags = list(c.get("flags", []))
+    flags = [fl for fl in c.get("flags", []) if fl not in ("-fsanitize=address", "--asan")]
     if "--no-asan" not in flags:
         flags = ["--no-asan"] + flags
     flat_py = os.path.join(TMP_DIR, f"{name}_flat.py")

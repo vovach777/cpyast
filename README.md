@@ -1,24 +1,53 @@
 # cpyast — C99 → Python `ast`
 
-A C compiler for a Python-only sandbox: [pycparser](https://github.com/eliben/pycparser) front end, own preprocessor, Python `ast` back end (`compile`/`exec`, or `ast.unparse` to a standalone `.py`). Sister project of [otcc_py](https://github.com/vovach777/otcc_py) (Bellard-style single pass); same integer and memory model, different front end.
+A C compiler for a Python-only sandbox: [pycparser](https://github.com/eliben/pycparser) front end, own preprocessor, Python `ast` back end (`compile`/`exec`, or `ast.unparse` to a standalone `.py`). Sister project of [otcc_py](https://github.com/vovach777/otcc_py) (Bellard-style single pass); unified flat ABI (`any-cpython-any-f64`) and CLI syntax.
 
 ```
 cd compiler
 python3 cpyast.py --run prog.c -- args          # compile and run
-python3 cpyast.py prog.c -o prog.py             # standalone .py (cpyast/ must be on sys.path)
+python3 cpyast.py prog.c -o prog.py             # write .py (default: stdout)
+python3 cpyast.py -fsanitize=address prog.c     # enable ASan/LSan checks
 python3 cpyast.py -E prog.c                     # preprocess only
 python3 tests/run.py                            # regression suite: PASS n/m
 ```
 
-Flags: `--trap` (check every signed operation), `--no-asan`, `-mlong=32|64`, `--float-eval=double`, `-D/-U/-I`.
-Requirements: CPython 3.10+, pycparser 2.21+ (2.21, 3.11 and 3.12 are tested), NumPy 2 for programs that use `float`.
+Requirements: CPython 3.10+, pycparser 2.21+ (stdlib `struct` for `float32`, no NumPy required).
+
+## CLI Options
+
+Fast mode (no memory sanitizer, `-O0`) is the default. Unknown options print an error with `--help` hint and exit with code `2`.
+
+| Option | Description | Aliases |
+|---|---|---|
+| `file.c ...` / `-` | Input C source file(s); `-` reads from `stdin` | — |
+| `-o FILE` | Write generated Python to `FILE` (default: `stdout`) | `-oFILE` |
+| `--run` | Compile and run immediately (program args after `--`) | — |
+| `-E` | Preprocess only | — |
+| `--src NAME` | Filename for diagnostics when reading `stdin` | — |
+| `-fsanitize=address` | Enable ASan/LSan memory checks (default: OFF) | `--asan` |
+| `--no-asan` | Disable memory checks (default, compatibility) | — |
+| `-ftrapv` | Trap signed integer overflow and invalid shifts | `--trap` |
+| `-O0` | No optimization passes (default) | — |
+| `-O1` | Hoist typed `memoryview`s (`opt_views`, fast mode) | `-O` |
+| `-O2` | `opt_list` (inlining + `list` promotion) + `opt_views` | — |
+| `--no-inline` | Disable function inlining in `-O2` | — |
+| `--float-eval=float\|double` | Floating-point evaluation precision (default: `float`) | — |
+| `-mlong=32\|64` | Size of C `long` in bits (default: `64`) | — |
+| `--heap=MiB`, `--stack=MiB`, `--mem-reserve=MiB` | Accepted with warning (`bytearray` heap grows on demand) | — |
+| `-D NAME[=V]`, `-U NAME`, `-I DIR` | Preprocessor macro/include controls (attached or separated) | — |
+| `-Wall`, `--pedantic`, `-Werror` | Accepted for CLI compatibility | `--Werror` |
+| `--standalone` | Embed `cpyast` runtime into generated `.py` | — |
+| `--strip`, `--compact`, `--line-buffered`, `--indent=N`, `--use-rt` | Accepted for CLI compatibility | — |
+| `-c`, `--mod NAME`, `--emit-rt` | Reserved for separate module linking (not yet implemented) | — |
+| `-h` | Show help and exit | `--help` |
+| `--version` | Show version and ABI triplet (`any-cpython-any-f64`) | — |
 
 ## Model
 
-- **Signed integers** are Python `int` (bigint): arithmetic never overflows; a value that does not fit its C type when it *lands* (assignment, store, argument, return) is a runtime error. `--trap` checks every operation instead.
+- **Signed integers** are Python `int` (bigint): arithmetic never overflows; a value that does not fit its C type when it *lands* (assignment, store, argument, return) is a runtime error. `-ftrapv` / `--trap` checks every operation instead.
 - **Unsigned integers** live in a 2¹⁵⁰ ring and are reduced to their width at observation points (compare, divide, shift right, print, store). Explicit casts wrap silently.
-- **Memory**: one byte block per object (`bytearray` + typed `memoryview`); pointers are block + offset, the sign of the absolute index is always checked, Python's `IndexError` covers the upper bound; ASan-style use-after-free and leak reports (`--no-asan` turns them off).
-- **`double`** is Python `float`; **`float`** is `numpy.float32`, rounded after every operation like gcc on x86-64; IEEE bytes in memory; C promotions, not NumPy's.
+- **Memory (`any-cpython-any-f64`)**: flat `bytearray` heap with exact growth (`extend(bytes(d))`) and a 42-view typed `memoryview` registry in default fast mode; `-fsanitize=address` / `--asan` switches to tagged 24/40 per-block `bytearray` + per-block `memoryview`s with bounds, UAF, RO, and leak checks.
+- **`double`** is Python `float`; **`float`** is rounded to IEEE binary32 via stdlib `struct` after every operation.
 - C89/C99 core: struct/union/enum with x86-64 layout, switch, goto (structured exits, otherwise a per-function state machine), function pointers, K&R, initializers incl. designators and brace elision; canonical `for` loops become `for … in range`.
 
 ## Layout
@@ -28,6 +57,7 @@ Requirements: CPython 3.10+, pycparser 2.21+ (2.21, 3.11 and 3.12 are tested), N
 | `compiler/` | the compiler (`cpyast/`: `preprocess.py`, `compile.py`, `rt.py`, `headers.py`, `cli.py`) |
 | `compiler/tests/` | regression suite, generated: C programs, gcc reference output, `run.py`; `tools/pp_ioccc_tokens.py` compares the preprocessor with `gcc -E` on IOCCC |
 | `research/claude/suite/` | suite source: probes by topic and `make_suite.py` (needs gcc and an otcc_py checkout for palic89) |
+| `research/argon/opt_list/` | `opt_list.py`, `opt_views.py`, `palic89_file.c`, and reproducible `run_polygon.sh` |
 | `stand/` | web playground UI (TanStack Start) over `cpyast.py --json` |
 
 Not yet: most of the C library beyond stdio output, string, stdlib basics and math (`scanf`, `fgets`, `stdin`, `time.h`, `unistd.h`, …).

@@ -146,7 +146,9 @@
   "src": "c/ptr_cmp_diff.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "pointer comparison of different objects",
   "expect_rc": "nonzero"
@@ -179,7 +181,9 @@
   "src": "c/asan_after_block.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "after the block",
   "expect_rc": "nonzero"
@@ -189,7 +193,9 @@
   "src": "c/use_after_free.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "use-after-free",
   "expect_rc": "nonzero"
@@ -199,7 +205,9 @@
   "src": "c/leak_report.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "leaked 1 block",
   "expect_rc": 0
@@ -209,7 +217,9 @@
   "src": "c/b5_before_block_const.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -219,7 +229,9 @@
   "src": "c/b5_e5.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -229,7 +241,9 @@
   "src": "c/neg_var_idx.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -239,7 +253,9 @@
   "src": "c/otcc_neg_malloc_rd.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -249,7 +265,9 @@
   "src": "c/otcc_neg_malloc_wr.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -259,7 +277,9 @@
   "src": "c/otcc_neg_local_rd.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -269,7 +289,9 @@
   "src": "c/otcc_neg_local_wr.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -279,7 +301,9 @@
   "src": "c/otcc_neg_global_rd.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -289,7 +313,9 @@
   "src": "c/otcc_neg_global_wr.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -299,7 +325,9 @@
   "src": "c/otcc_neg_aset_neg.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -309,7 +337,9 @@
   "src": "c/otcc_neg_ainc_neg.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "before the block",
   "expect_rc": "nonzero"
@@ -581,7 +611,9 @@
   "src": "c/m3_struct_asan.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "after the block",
   "expect_rc": "nonzero"
@@ -897,7 +929,9 @@
   "src": "c/goto_h_asan_in_auto.c",
   "args": [],
   "stdin": null,
-  "flags": [],
+  "flags": [
+   "-fsanitize=address"
+  ],
   "standalone": false,
   "expect_err": "after the block",
   "expect_rc": "nonzero"
