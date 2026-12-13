@@ -141,6 +141,7 @@ def _cli(argv: list[str]) -> int:
     run = False
     standalone = True  # Amalgamation (embedded cpyast.rt) by default; --use-rt disables
     compact = False
+    line_buffered = False
     trap = False
     asan = False  # Fast mode by default; -fsanitize=address / --asan enables checks
     preprocess_only = False
@@ -218,7 +219,9 @@ def _cli(argv: list[str]) -> int:
             sys.stderr.write(f"cpyast: warning: {opt_nm} ignored (bytearray heap grows on demand)\n")
         elif a == "--compact":
             compact = True
-        elif a in ("-Wall", "--pedantic", "-Werror", "--Werror", "--strip", "--line-buffered"):
+        elif a == "--line-buffered":
+            line_buffered = True
+        elif a in ("-Wall", "--pedantic", "-Werror", "--Werror", "--strip"):
             pass
         elif a.startswith("--indent="):
             val = a.split("=", 1)[1]
@@ -336,6 +339,7 @@ def _cli(argv: list[str]) -> int:
             asan=asan,
             float_eval=float_eval,
             standalone=False,
+            line_buffered=line_buffered,
         )
     except CError as e:
         sys.stderr.write(str(e) + "\n")
@@ -370,24 +374,20 @@ def _cli(argv: list[str]) -> int:
         sys.stderr.write(f"{units[0][1]}:1:1: error: no main\n")
         return 1
 
-    stdin_stream = None if sys.stdin.isatty() else sys.stdin.buffer
-    rc, out_b, err_b = execute(
+    rc, _, _ = execute(
         py_text,
         compiled.main_py,
         compiled.main_params,
         stdin=b"",
-        stdin_stream=stdin_stream,
+        stdin_stream=sys.stdin.buffer,
         argv=[units[0][1], *program_args],
         trap=trap,
         asan=asan,
         mlong=mlong,
         module=py_mod,
+        capture=False,
+        line_buffered=True if line_buffered else None,
     )
-    if out_b:
-        sys.stdout.buffer.write(out_b)
-        sys.stdout.buffer.flush()
-    if err_b:
-        sys.stderr.buffer.write(err_b)
     return rc
 
 
@@ -404,9 +404,19 @@ def execute(
     timeout: float | None = None,
     module: ast.Module | None = None,
     stdin_stream: object | None = None,
+    capture: bool = True,
+    line_buffered: bool | None = None,
 ) -> tuple[int, bytes, bytes]:
     rt = RT()
-    rt.reset(stdin=stdin, argv=argv or ["prog"], trap=trap, asan=asan, mlong=mlong)
+    rt.reset(
+        stdin=stdin,
+        argv=argv or ["prog"],
+        trap=trap,
+        asan=asan,
+        mlong=mlong,
+        line_buffered=line_buffered,
+        capture=capture,
+    )
     rt._stdin_stream = stdin_stream
     install(rt)
     sys.modules["cpyast_rt"] = rt
@@ -437,50 +447,48 @@ def execute(
         rc = int(rc)
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    except KeyboardInterrupt:
+        rc = 130
     except RTError as e:
         rc = 1
-        rt.err += (e.message + "\n").encode()
+        rt._stdio.write_stderr((e.message + "\n").encode())
     except ZeroDivisionError as e:
         rc = 1
         file, line, func = rt.locate_tb(e.__traceback__)
-        rt.err += f"{file}:{line}: in {func}(): runtime error: division by zero\n".encode()
+        rt._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: division by zero\n".encode())
     except ValueError as e:
         fault = rt.mem_fault(e)
         if fault:
             rc = 1
             file, line, func = rt.locate_tb(e.__traceback__)
-            rt.err += f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode()
+            rt._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode())
         elif "shift" in str(e):
             rc = 1
             file, line, func = rt.locate_tb(e.__traceback__)
-            rt.err += f"{file}:{line}: in {func}(): runtime error: shift exponent out of range\n".encode()
+            rt._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: shift exponent out of range\n".encode())
         else:
-            rc = 1
-            rt.err += f"internal: {type(e).__name__}: {e}\n".encode()
-            rt.err += traceback.format_exc().encode()
+            rt._stdio.write_stderr((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
     except (IndexError, AttributeError, TypeError) as e:
         fault = rt.mem_fault(e)
         rc = 1
         if fault:
             file, line, func = rt.locate_tb(e.__traceback__)
-            rt.err += f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode()
+            rt._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode())
         else:
-            rt.err += f"internal: {type(e).__name__}: {e}\n".encode()
-            rt.err += traceback.format_exc().encode()
+            rt._stdio.write_stderr((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
     except TimeoutError:
         rc = 124
-        rt.err += b"time limit\n"
+        rt._stdio.write_stderr(b"time limit\n")
     except Exception as e:
         rc = 1
-        rt.err += f"internal: {type(e).__name__}: {e}\n".encode()
-        rt.err += traceback.format_exc().encode()
+        rt._stdio.write_stderr((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
     finally:
         if armed:
             signal.alarm(0)
         rt.close_files()
     leaks = rt.leaks()
     if leaks:
-        rt.err += (leaks + "\n").encode()
+        rt._stdio.write_stderr((leaks + "\n").encode())
     return rc, bytes(rt.out), bytes(rt.err)
 
 

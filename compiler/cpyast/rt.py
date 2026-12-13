@@ -17,6 +17,14 @@ import struct
 import os
 import re
 import sys
+
+try:
+    from crt.stdio import FileObj, Stdio, format_c, format_parsed, parse_fmt
+except ImportError:
+    _crt_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _crt_root not in sys.path:
+        sys.path.insert(0, _crt_root)
+    from crt.stdio import FileObj, Stdio, format_c, format_parsed, parse_fmt
 from functools import cmp_to_key
 
 ABI_TRIPLET = "any-cpython-any-f64"
@@ -89,17 +97,6 @@ class RTError(Exception):
         self.message = message
 
 
-class FileObj:
-    __slots__ = ("kind", "fh", "eof", "err", "pushback")
-
-    def __init__(self, kind: str, fh=None):
-        self.kind = kind
-        self.fh = fh
-        self.eof = False
-        self.err = False
-        self.pushback: list[int] = []
-
-
 class RT:
     Flow = Flow
     abi_triplet: str = ABI_TRIPLET
@@ -107,6 +104,26 @@ class RT:
 
     def __init__(self) -> None:
         self.reset()
+
+    @property
+    def out(self) -> bytearray:
+        return self._stdio.out_captured
+
+    @property
+    def err(self) -> bytearray:
+        return self._stdio.err_captured
+
+    @property
+    def _stdin_stream(self):
+        return self._stdio._stdin_stream
+
+    @_stdin_stream.setter
+    def _stdin_stream(self, val):
+        self._stdio._stdin_stream = val
+
+    def set_line_buffered(self, on: bool = True) -> None:
+        self._line_buffered = bool(on)
+        self._stdio.set_line_buffered(on)
 
     def reset(
         self,
@@ -116,22 +133,29 @@ class RT:
         trap: bool = False,
         asan: bool = True,
         mlong: int = 64,
+        line_buffered: bool | None = None,
+        capture: bool = False,
     ) -> None:
         if hasattr(self, "_view_casts"):
             self._release_views()
         if hasattr(self, "_bbase"):
             for bid in range(1, len(self._bbase)):
                 self._release_blk_views(bid)
-        self.stdin = stdin
-        self.ip = 0
-        self._stdin_stream = None
-        self._stdin_buf = b""
-        self._stdin_bpos = 0
-        self.out = bytearray()
-        self.err = bytearray()
         self.trap = trap
         self.asan = asan
         self.mlong = 32 if mlong == 32 else 64
+        self._line_buffered: bool | None = line_buffered
+        self._stdio = Stdio(
+            self._walk,
+            self._read_bytes_checked,
+            self._copy_bytes_to,
+            on_error=self.fail,
+            set_errno=self._set_errno,
+            mlong=self.mlong,
+            line_buffered=line_buffered,
+            capture=capture,
+            stdin_bytes=stdin,
+        )
         # Flat heap (--no-asan): pure bytearray + shared 42-view registry (little-endian)
         self.HEAP: bytearray | None = None
         self._hcap = 0
@@ -165,12 +189,6 @@ class RT:
         self.cstdin = 1
         self.stdout = 2
         self.stderr = 3
-        self._files: dict[int, FileObj] = {
-            1: FileObj("in"),
-            2: FileObj("out"),
-            3: FileObj("err"),
-        }
-        self._next_fid = 4
         # va_list handles: 0=NULL, 1+=va_start/va_copy
         self._vas: dict[int, list] = {}
         self._next_va = 1
@@ -646,6 +664,8 @@ class RT:
         return self.file, self.line, self.func
 
     def fail(self, msg: str) -> None:
+        if hasattr(self, "_stdio"):
+            self._stdio.flush_out()
         file, line, func = self.locate()
         raise RTError(f"{file}:{line}: in {func}(): runtime error: {msg}")
 
@@ -1466,321 +1486,59 @@ class RT:
 
     # --- stdio -------------------------------------------------------------
 
-    def _read_fmt(self, fmt: object) -> bytes:
-        if isinstance(fmt, str):
-            return fmt.encode("latin1")
-        if isinstance(fmt, (bytes, bytearray)):
-            return bytes(fmt)
-        if self._is_mem(fmt):
-            return self._walk(fmt)
-        self.fail("bad format string")
-        return b""
-
-    def _arg_int(self, a: object) -> int:
-        return int(a)  # type: ignore[arg-type]
-
-    def format(self, fmt: object, args: tuple) -> bytes:
-        raw = self._read_fmt(fmt)
-        out = bytearray()
-        i = 0
-        ai = 0
-        n = len(raw)
-        while i < n:
-            if raw[i] != 37 or i + 1 >= n:
-                out.append(raw[i])
-                i += 1
-                continue
-            i += 1
-            if raw[i] == 37:
-                out.append(37)
-                i += 1
-                continue
-            flags = set()
-            while i < n and raw[i] in b"-+ #0":
-                flags.add(chr(raw[i]))
-                i += 1
-            width = -1
-            if i < n and raw[i] == 42:
-                width = self._arg_int(args[ai])
-                ai += 1
-                i += 1
-            else:
-                w = 0
-                saw = False
-                while i < n and 48 <= raw[i] <= 57:
-                    w = w * 10 + raw[i] - 48
-                    i += 1
-                    saw = True
-                if saw:
-                    width = w
-            prec = -1
-            if i < n and raw[i] == 46:
-                i += 1
-                if i < n and raw[i] == 42:
-                    prec = self._arg_int(args[ai])
-                    ai += 1
-                    i += 1
-                else:
-                    prec = 0
-                    while i < n and 48 <= raw[i] <= 57:
-                        prec = prec * 10 + raw[i] - 48
-                        i += 1
-            length = ""
-            if i + 1 < n and raw[i : i + 2] in (b"hh", b"ll"):
-                length = raw[i : i + 2].decode()
-                i += 2
-            elif i < n and raw[i] in b"hlz":
-                length = chr(raw[i])
-                i += 1
-            if i >= n:
-                self.fail("truncated format string")
-            spec = chr(raw[i])
-            i += 1
-            if ai >= len(args) and spec != "%":
-                self.fail(f"missing printf argument for %{spec}")
-            piece = self._conv(spec, length, flags, width, prec, args[ai] if args else 0)
-            if spec != "%":
-                ai += 1
-            out += piece
-        return bytes(out)
-
-    def _conv(self, spec: str, length: str, flags: set, width: int, prec: int, arg: object) -> bytes:
-        if spec in ("d", "i"):
-            bits = {"hh": 8, "h": 16, "": 32, "l": self.mlong, "ll": 64, "z": self.mlong}[length if length in ("hh", "h", "", "l", "ll", "z") else ""]
-            v = self.fit_s(self._arg_int(arg), bits, {8: "signed char", 16: "short", 32: "int", 64: "long"}.get(bits, "int"))
-            return self._pad_num(str(v), flags, width, signed=True)
-        if spec in ("u", "x", "X", "o"):
-            bits = {"hh": 8, "h": 16, "": 32, "l": self.mlong, "ll": 64, "z": self.mlong}.get(length, 32)
-            v = self.settle(self._arg_int(arg), bits)
-            base = {"u": 10, "o": 8, "x": 16, "X": 16}[spec]
-            body = format(v, {10: "d", 8: "o", 16: "x"}[base])
-            if spec == "X":
-                body = body.upper()
-            if "#" in flags and v != 0:
-                body = {"o": "0", "x": "0x", "X": "0X"}.get(spec, "") + body
-            return self._pad_num(body, flags, width, signed=False)
-        if spec == "c":
-            v = self._arg_int(arg) & 255
-            return self._pad_raw(bytes([v]), flags, width)
-        if spec == "s":
-            if self._is_mem(arg):
-                data = self._walk(arg)
-            elif isinstance(arg, str):
-                data = arg.encode("latin1")
-            else:
-                self.fail("%s expects a string")
-                data = b""
-            if prec >= 0:
-                data = data[:prec]
-            return self._pad_raw(data, flags, width)
-        if spec == "p":
-            if arg == 0 or arg is None:
-                body = b"(nil)"
-            else:
-                body = ("0x%x" % int(arg)).encode()  # type: ignore[arg-type]
-            return self._pad_raw(body, flags, width)
-        if spec in "feEgGaA":
-            return self._conv_float(spec, flags, width, prec, arg)
-        self.fail(f"unsupported format %{spec}")
-        return b""
-
-    def _conv_float(self, spec: str, flags: set, width: int, prec: int, arg: object) -> bytes:
-        x = float(arg)  # type: ignore[arg-type]
-        upper = spec in "FEGA"
-        if x != x:
-            body = "NAN" if upper else "nan"
-            neg = False
-        elif math.isinf(x):
-            body = "INF" if upper else "inf"
-            neg = x < 0
-        else:
-            neg = x < 0 or (x == 0.0 and math.copysign(1.0, x) < 0)
-            ax = -x if neg else x
-            if spec in "aA":
-                # Default %a is the shortest exact hex, not 6 digits.
-                body = self._hex_float(ax, prec, "#" in flags)
-            else:
-                if prec < 0:
-                    prec = 6
-                alt = "#" if "#" in flags else ""
-                if spec in "fF":
-                    body = format(ax, f"{alt}.{prec}f")
-                elif spec in "eE":
-                    body = format(ax, f"{alt}.{prec}e")
-                else:
-                    gp = 1 if prec == 0 else prec
-                    body = format(ax, f"{alt}.{gp}g")
-            if upper:
-                body = body.upper()
-        if neg:
-            body = "-" + body
-        return self._pad_num(body, flags, width, signed=True)
-
-    def _hex_float(self, x: float, prec: int, alt: bool) -> str:
-        """glibc %a. prec < 0 is the default (shortest exact, no trailing zeros).
-
-        A given precision is hex digits after the point, rounded half away from
-        zero. A carry may leave the leading digit as 2; it is not renormalized.
-        """
-        bits = struct.unpack("<Q", struct.pack("<d", float(x)))[0]
-        bexp = (bits >> 52) & 0x7FF
-        mant = bits & ((1 << 52) - 1)
-        if bexp == 0 and mant == 0:
-            exp = 0
-            lead = 0
-            raw = ""
-        elif bexp == 0:
-            exp = -1022
-            lead = 0
-            raw = f"{mant:013x}"
-        else:
-            exp = bexp - 1023
-            lead = 1
-            raw = f"{mant:013x}"
-        if prec < 0:
-            frac = raw.rstrip("0")
-            if not frac:
-                return f"0x{lead:x}.p{exp:+d}" if alt else f"0x{lead:x}p{exp:+d}"
-            return f"0x{lead:x}.{frac}p{exp:+d}"
-        if prec == 0:
-            round_up = self._hex_round_up(raw, 0, lead, "")
-            frac = ""
-        elif len(raw) <= prec:
-            round_up = False
-            frac = raw + "0" * (prec - len(raw))
-        else:
-            frac = raw[:prec]
-            round_up = self._hex_round_up(raw, prec, lead, frac)
-        if round_up:
-            if prec == 0:
-                lead += 1
-            else:
-                n = int(frac, 16) + 1
-                if n >= (1 << (4 * prec)):
-                    lead += 1
-                    frac = "0" * prec
-                else:
-                    frac = f"{n:0{prec}x}"
-        if prec == 0:
-            return f"0x{lead:x}.p{exp:+d}" if alt else f"0x{lead:x}p{exp:+d}"
-        return f"0x{lead:x}.{frac}p{exp:+d}"
-
-    def _hex_round_up(self, raw: str, prec: int, lead: int, frac: str) -> bool:
-        """Round half to even on the kept hex digit. More than half always goes up."""
-        if prec >= len(raw):
-            return False
-        digit = raw[prec]
-        if digit < "8":
-            return False
-        if digit > "8" or any(c != "0" for c in raw[prec + 1 :]):
-            return True
-        if prec == 0:
-            return (lead & 1) == 1
-        return int(frac[-1], 16) & 1 == 1
-
-    def _pad_num(self, body: str, flags: set, width: int, signed: bool) -> bytes:
-        sign = ""
-        if body.startswith("-"):
-            sign = "-"
-            body = body[1:]
-        elif "+" in flags and signed:
-            sign = "+"
-        elif " " in flags and signed:
-            sign = " "
-        raw = (sign + body).encode()
-        if width < 0 or len(raw) >= width:
-            return raw
-        pad = width - len(raw)
-        if "-" in flags:
-            return raw + b" " * pad
-        if "0" in flags:
-            return (sign + "0" * pad + body).encode() if sign else b"0" * pad + raw
-        return b" " * pad + raw
-
-    def _pad_raw(self, raw: bytes, flags: set, width: int) -> bytes:
-        if width < 0 or len(raw) >= width:
-            return raw
-        pad = b" " * (width - len(raw))
-        return raw + pad if "-" in flags else pad + raw
-
-    def _fobj(self, f: object) -> FileObj | None:
-        if isinstance(f, int):
-            return self._files.get(f)
-        if isinstance(f, FileObj):
-            return f
-        return None
+    def _read_bytes_checked(self, ptr: int, need: int) -> bytes:
+        raw, bo, blen, _ = self._pair(ptr)
+        if bo < 0 or bo + need > blen:
+            self.fail("fwrite out of bounds")
+        return bytes(raw[bo : bo + need])
 
     def _write(self, dest: object, data: bytes) -> int:
-        fo = self._fobj(dest)
-        if fo is None:
-            self.fail("bad FILE*")
-            return 0
-        if fo.kind == "out":
-            self.out += data
-            return len(data)
-        if fo.kind == "err":
-            self.err += data
-            return len(data)
-        if fo.kind == "file" and fo.fh is not None:
-            fo.fh.write(data)
-            return len(data)
-        self.fail("bad FILE*")
-        return 0
+        return self._stdio.write_stream(dest, data)
+
+    def format(self, fmt: object, args: tuple) -> bytes:
+        return self._stdio.format(fmt, args)
+
+    def write_stdout_lit(self, data: bytes) -> int:
+        return self._stdio.write_stdout(data)
+
+    def write_lit(self, stream: object, data: bytes) -> int:
+        return self._stdio.write_stream(stream, data)
 
     def printf(self, fmt: object, *args: object) -> int:
-        return self._write(self.stdout, self.format(fmt, args))
+        return self._stdio.printf(fmt, *args)
+
+    def printf_p(self, parsed: tuple, *args: object) -> int:
+        return self._stdio.printf_parsed(parsed, *args)
 
     def fprintf(self, stream: object, fmt: object, *args: object) -> int:
-        return self._write(stream, self.format(fmt, args))
+        return self._stdio.fprintf(stream, fmt, *args)
+
+    def fprintf_p(self, stream: object, parsed: tuple, *args: object) -> int:
+        return self._stdio.fprintf_parsed(stream, parsed, *args)
 
     def sprintf(self, dst: int, fmt: object, *args: object) -> int:
-        data = self.format(fmt, args) + b"\x00"
-        self._copy_bytes_to(dst, data)
-        return len(data) - 1
+        return self._stdio.sprintf(dst, fmt, *args)
+
+    def sprintf_p(self, dst: int, parsed: tuple, *args: object) -> int:
+        return self._stdio.sprintf_parsed(dst, parsed, *args)
 
     def snprintf(self, dst: int, n: int, fmt: object, *args: object) -> int:
-        data = self.format(fmt, args)
-        n = int(n)
-        if n <= 0:
-            return len(data)
-        take = data[: n - 1] + b"\x00"
-        self._copy_bytes_to(dst, take)
-        return len(data)
+        return self._stdio.snprintf(dst, n, fmt, *args)
+
+    def snprintf_p(self, dst: int, n: int, parsed: tuple, *args: object) -> int:
+        return self._stdio.snprintf_parsed(dst, n, parsed, *args)
 
     def puts(self, s: int) -> int:
-        data = self._walk(s) + b"\n"
-        self._write(self.stdout, data)
-        return 0
+        return self._stdio.puts(s)
+
+    def puts_lit(self, data: bytes) -> int:
+        return self._stdio.puts_lit(data)
 
     def putchar(self, c: int) -> int:
-        b = int(c) & 255
-        self._write(self.stdout, bytes([b]))
-        return b
+        return self._stdio.putchar(c)
 
     def getchar(self) -> int:
-        if self.ip < len(self.stdin):
-            c = self.stdin[self.ip]
-            self.ip += 1
-            return c
-        stream = self._stdin_stream
-        if stream is None:
-            return -1
-        buf = self._stdin_buf
-        pos = self._stdin_bpos
-        if pos >= len(buf):
-            # First touch pulls a chunk, not the whole pipe. A program that
-            # never calls getchar does not block, and /dev/zero does not
-            # get drained up front.
-            buf = stream.read(65536)
-            self._stdin_buf = buf if isinstance(buf, bytes) else bytes(buf)
-            pos = 0
-            if not self._stdin_buf:
-                self._stdin_stream = None
-                self._stdin_bpos = 0
-                return -1
-        c = self._stdin_buf[pos]
-        self._stdin_bpos = pos + 1
-        return c
+        return self._stdio.getchar()
 
     def mem_fault(self, exc: BaseException) -> str | None:
         """Map a bare flat-heap failure back to a C runtime error."""
@@ -1807,169 +1565,55 @@ class RT:
         return self._errno_ptr
 
     def fopen(self, path: int, mode: int) -> int:
-        p = self._walk(path).decode("latin1")
-        m = self._walk(mode).decode("latin1")
-        if "b" not in m:
-            m += "b"
-        try:
-            fh = open(p, m)
-        except OSError as exc:
-            self._set_errno(exc.errno or 2)
-            return 0
-        fid = self._next_fid
-        self._next_fid += 1
-        self._files[fid] = FileObj("file", fh)
-        return fid
+        return self._stdio.fopen(path, mode)
 
     def fclose(self, f: object) -> int:
-        fo = self._fobj(f)
-        if fo is not None and fo.fh is not None:
-            fo.fh.close()
-            fo.fh = None
-            return 0
-        return -1
+        return self._stdio.fclose(f)
 
     def fflush(self, f: object) -> int:
-        if f == 0 or f is None:
-            for fo in self._files.values():
-                if fo.fh is not None:
-                    try:
-                        fo.fh.flush()
-                    except OSError:
-                        pass
-            return 0
-        fo = self._fobj(f)
-        if fo is not None:
-            if fo.fh is not None:
-                try:
-                    fo.fh.flush()
-                except OSError as exc:
-                    fo.err = True
-                    self._set_errno(exc.errno or 5)
-                    return -1
-            return 0
-        return -1
+        return self._stdio.fflush(f)
 
     def fgetc(self, f: object) -> int:
-        fo = self._fobj(f)
-        if fo is None:
-            self.fail("fgetc of bad FILE")
-            return -1
-        if fo.pushback:
-            return fo.pushback.pop()
-        if fo.kind in ("in", "out"):
-            c = self.getchar()
-            if c < 0:
-                fo.eof = True
-            return c
-        if fo.fh is None:
-            self.fail("fgetc of bad FILE")
-            return -1
-        b = fo.fh.read(1)
-        if not b:
-            fo.eof = True
-            return -1
-        return b[0]
+        return self._stdio.fgetc(f)
 
     def ungetc(self, c: int, f: object) -> int:
-        fo = self._fobj(f)
-        if fo is None:
-            self.fail("ungetc of bad FILE")
-            return -1
-        c = int(c)
-        if c == -1:
-            return -1
-        fo.eof = False
-        b = c & 255
-        fo.pushback.append(b)
-        return b
+        return self._stdio.ungetc(c, f)
 
     def fgets(self, s: int, size: int, f: object) -> int:
-        size = int(size)
-        if size <= 0:
-            return 0
-        out = bytearray()
-        while len(out) < size - 1:
-            c = self.fgetc(f)
-            if c < 0:
-                break
-            out.append(c)
-            if c == 10:
-                break
-        if not out:
-            return 0
-        out.append(0)
-        self._copy_bytes_to(s, bytes(out))
-        return s
+        return self._stdio.fgets(s, size, f)
 
     def fputs(self, s: int, f: object) -> int:
-        self._write(f, self._walk(s))
-        return 0
+        return self._stdio.fputs(s, f)
+
+    def fputs_lit(self, data: bytes, f: object) -> int:
+        return self._stdio.fputs_lit(data, f)
 
     def fseek(self, f: object, offset: int, whence: int) -> int:
-        fo = self._fobj(f)
-        if fo is None or fo.fh is None:
-            self._set_errno(9)
-            return -1
-        fo.pushback.clear()
-        fo.eof = False
-        try:
-            fo.fh.seek(int(offset), int(whence))
-            return 0
-        except OSError as exc:
-            fo.err = True
-            self._set_errno(exc.errno or 22)
-            return -1
+        return self._stdio.fseek(f, offset, whence)
 
     def ftell(self, f: object) -> int:
-        fo = self._fobj(f)
-        if fo is None or fo.fh is None:
-            self._set_errno(9)
-            return -1
-        try:
-            return int(fo.fh.tell()) - len(fo.pushback)
-        except OSError as exc:
-            fo.err = True
-            self._set_errno(exc.errno or 22)
-            return -1
+        return self._stdio.ftell(f)
 
     def rewind(self, f: object) -> int:
-        fo = self._fobj(f)
-        if fo is not None:
-            fo.pushback.clear()
-            fo.eof = False
-            fo.err = False
-            if fo.fh is not None:
-                fo.fh.seek(0, 0)
-        return 0
+        return self._stdio.rewind(f)
 
     def feof(self, f: object) -> int:
-        fo = self._fobj(f)
-        if fo is None:
-            return 0
-        return 1 if fo.eof else 0
+        return self._stdio.feof(f)
 
     def ferror(self, f: object) -> int:
-        fo = self._fobj(f)
-        if fo is None:
-            return 0
-        return 1 if fo.err else 0
+        return self._stdio.ferror(f)
 
     def clearerr(self, f: object) -> int:
-        fo = self._fobj(f)
-        if fo is not None:
-            fo.eof = False
-            fo.err = False
-        return 0
+        return self._stdio.clearerr(f)
 
     def perror(self, s: object) -> int:
         msg = os.strerror(self._get_errno()).encode("latin1", "replace")
         if s != 0 and s is not None and self._is_mem(s):
             prefix = self._walk(s)
             if prefix:
-                self._write(self.stderr, prefix + b": " + msg + b"\n")
+                self._stdio.write_stderr(prefix + b": " + msg + b"\n")
                 return 0
-        self._write(self.stderr, msg + b"\n")
+        self._stdio.write_stderr(msg + b"\n")
         return 0
 
     def _va_obj(self, ap: object) -> list | None:
@@ -2225,53 +1869,13 @@ class RT:
         return assigned
 
     def fputc(self, c: int, f: object) -> int:
-        b = bytes([int(c) & 255])
-        self._write(f, b)
-        return b[0]
+        return self._stdio.fputc(c, f)
 
     def fread(self, ptr: int, size: int, nmemb: int, f: object) -> int:
-        size, nmemb = int(size), int(nmemb)
-        need = size * nmemb
-        if need <= 0:
-            return 0
-        fo = self._fobj(f)
-        if fo is None:
-            self.fail("fread of bad FILE")
-            return 0
-        out = bytearray()
-        while fo.pushback and len(out) < need:
-            out.append(fo.pushback.pop())
-        rem = need - len(out)
-        if rem > 0:
-            if fo.kind in ("in", "out"):
-                for _ in range(rem):
-                    c = self.getchar()
-                    if c < 0:
-                        fo.eof = True
-                        break
-                    out.append(c)
-            elif fo.fh is not None:
-                data = fo.fh.read(rem)
-                if len(data) < rem:
-                    fo.eof = True
-                out.extend(data)
-            else:
-                self.fail("fread of bad FILE")
-        if not out:
-            return 0
-        self._copy_bytes_to(ptr, bytes(out))
-        return len(out) // size if size else 0
+        return self._stdio.fread(ptr, size, nmemb, f)
 
     def fwrite(self, ptr: int, size: int, nmemb: int, f: object) -> int:
-        size, nmemb = int(size), int(nmemb)
-        need = size * nmemb
-        if need <= 0:
-            return 0
-        raw, bo, blen, _ = self._pair(ptr)
-        if bo < 0 or bo + need > blen:
-            self.fail("fwrite out of bounds")
-        self._write(f, bytes(raw[bo : bo + need]))
-        return nmemb
+        return self._stdio.fwrite(ptr, size, nmemb, f)
 
     # --- misc --------------------------------------------------------------
 
@@ -2286,6 +1890,7 @@ class RT:
 
     def cexit(self, code: int) -> None:
         self.exited = int(code)
+        self._stdio.flush_out()
         raise SystemExit(int(code))
 
     def cabort(self) -> None:
@@ -2588,26 +2193,19 @@ class RT:
         return p
 
     def close_files(self) -> None:
-        for fo in self._files.values():
-            if fo.fh is not None:
-                try:
-                    fo.fh.close()
-                except Exception:
-                    pass
-                fo.fh = None
+        self._stdio.close_files()
 
     def run_main(self, fn: object, argv: list[str] | None = None, nparams: int = 0) -> int:
         """Entry for `python3 out.py`. Does not reset heap: module init already ran."""
         import traceback
 
-        self.out = bytearray()
-        self.err = bytearray()
         self.exited = None
-        self.stdin = b""
-        self.ip = 0
-        self._stdin_buf = b""
-        self._stdin_bpos = 0
-        self._stdin_stream = sys.stdin.buffer
+        self._stdio.mlong = self.mlong
+        self._stdio.reset_streams(
+            stdin_stream=sys.stdin.buffer,
+            capture=False,
+            line_buffered=self._line_buffered,
+        )
         self._argv_strs = list(argv or ["prog"])
         try:
             if nparams >= 2:
@@ -2619,48 +2217,42 @@ class RT:
             rc = 0 if rc is None else int(rc)
         except SystemExit as e:
             rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        except KeyboardInterrupt:
+            rc = 130
         except RTError as e:
             rc = 1
-            self.err += (e.message + "\n").encode()
+            self._stdio.write_stderr((e.message + "\n").encode())
         except ZeroDivisionError as e:
             rc = 1
             file, line, func = self.locate_tb(e.__traceback__)
-            self.err += f"{file}:{line}: in {func}(): runtime error: division by zero\n".encode()
+            self._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: division by zero\n".encode())
         except ValueError as e:
             rc = 1
             fault = self.mem_fault(e)
             if fault:
                 file, line, func = self.locate_tb(e.__traceback__)
-                self.err += f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode()
+                self._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode())
             elif "shift" in str(e):
                 file, line, func = self.locate_tb(e.__traceback__)
-                self.err += f"{file}:{line}: in {func}(): runtime error: shift exponent out of range\n".encode()
+                self._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: shift exponent out of range\n".encode())
             else:
-                self.err += f"internal: {type(e).__name__}: {e}\n".encode()
-                self.err += traceback.format_exc().encode()
+                self._stdio.write_stderr((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
         except (IndexError, AttributeError, TypeError, struct.error) as e:
             fault = self.mem_fault(e)
             rc = 1
             if fault:
                 file, line, func = self.locate_tb(e.__traceback__)
-                self.err += f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode()
+                self._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode())
             else:
-                self.err += f"internal: {type(e).__name__}: {e}\n".encode()
-                self.err += traceback.format_exc().encode()
+                self._stdio.write_stderr((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
         except Exception as e:
             rc = 1
-            self.err += f"internal: {type(e).__name__}: {e}\n".encode()
-            self.err += traceback.format_exc().encode()
+            self._stdio.write_stderr((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
         finally:
             self.close_files()
         leaks = self.leaks()
         if leaks:
-            self.err += (leaks + "\n").encode()
-        if self.out:
-            sys.stdout.buffer.write(self.out)
-            sys.stdout.buffer.flush()
-        if self.err:
-            sys.stderr.buffer.write(self.err)
+            self._stdio.write_stderr((leaks + "\n").encode())
         return rc
 
 

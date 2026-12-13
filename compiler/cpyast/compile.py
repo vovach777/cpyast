@@ -23,6 +23,15 @@ from pycparser import c_ast, c_parser
 
 from cpyast.preprocess import PP, PreprocessError, preprocess
 
+try:
+    from crt.stdio import parse_fmt as _parse_fmt
+except ImportError:
+    import os as _os_c
+    _crt_root = _os_c.path.dirname(_os_c.path.dirname(_os_c.path.dirname(_os_c.path.abspath(__file__))))
+    if _crt_root not in sys.path:
+        sys.path.insert(0, _crt_root)
+    from crt.stdio import parse_fmt as _parse_fmt
+
 # ---------------------------------------------------------------------------
 # Types
 
@@ -207,6 +216,8 @@ BUILTIN_FUNCS = {
     "fclose": "fclose",
     "fgetc": "fgetc",
     "fputc": "fputc",
+    "getc": "fgetc",
+    "putc": "fputc",
     "fread": "fread",
     "fwrite": "fwrite",
     "isdigit": "isdigit",
@@ -361,7 +372,7 @@ def _walk_addr(node: c_ast.Node | None, acc: set[str]) -> None:
 
 
 class Compiler:
-    def __init__(self, mlong: int = 64, trap: bool = False, asan: bool = True, float_eval: str = "float"):
+    def __init__(self, mlong: int = 64, trap: bool = False, asan: bool = True, float_eval: str = "float", line_buffered: bool = False):
         self.mlong = 32 if mlong == 32 else 64
         self.trap = trap
         self.asan = asan
@@ -429,8 +440,10 @@ class Compiler:
         self.nonneg_expr: set[int] = set()
         self.uses_float = False
         self.f32_hoist: dict[tuple, str] = {}
+        self.line_buffered = bool(line_buffered)
         self._str_pool: dict[bytes, str] = {}
         self._str_names: set[str] = set()
+        self._fmt_pool: dict[bytes, tuple[str, tuple]] = {}
         self._init_types()
         self._seed_builtins()
 
@@ -883,6 +896,35 @@ class Compiler:
             self._str_pool[blob] = name
             self._str_names.add(name)
         return self.nm(name)
+
+    def _intern_fmt(self, raw: bytes) -> tuple[str | None, bytes | None]:
+        """Return (None, lit_bytes) if format has no % specs, else (global_name, None)."""
+        parsed = _parse_fmt(raw)
+        if not parsed:
+            return None, b""
+        if len(parsed) == 1 and isinstance(parsed[0], bytes):
+            return None, parsed[0]
+        entry = self._fmt_pool.get(raw)
+        if entry is None:
+            idx = len(self._fmt_pool)
+            name = f"_F{idx}"
+            while name in self.used_py:
+                idx += 1
+                name = f"_F{idx}"
+            self.used_py.add(name)
+            self._fmt_pool[raw] = (name, parsed)
+        else:
+            name = entry[0]
+        return name, None
+
+    def _ast_parsed_fmt(self, parsed: tuple) -> ast.Tuple:
+        elts: list[ast.expr] = []
+        for item in parsed:
+            if isinstance(item, bytes):
+                elts.append(self.const(item))
+            else:
+                elts.append(ast.Tuple(elts=[self.const(x) for x in item], ctx=ast.Load()))
+        return ast.Tuple(elts=elts, ctx=ast.Load())
 
     def _init_string(self, addr: ast.expr, ty: Ty, init: c_ast.Constant) -> list[ast.stmt]:
         data = decode_string(init.value) + b"\x00"
@@ -3003,26 +3045,60 @@ class Compiler:
         if meth == "printf":
             if not args:
                 self.err("printf needs a format", node)
+            if isinstance(args[0], c_ast.Constant) and args[0].type == "string":
+                raw = decode_string(args[0].value)
+                fname, lit = self._intern_fmt(raw)
+                rest = [self.vararg(*self.gen_expr(a)) for a in args[1:]]
+                if lit is not None and not rest:
+                    return self.rt("write_stdout_lit", [self.const(lit)]), self.INT
+                if fname is not None:
+                    return self.rt("printf_p", [self.nm(fname), *rest]), self.INT
+                return self.rt("printf", [self.const(raw), *rest]), self.INT
             fmt, _ = arg(0)
             rest = [self.vararg(*self.gen_expr(a)) for a in args[1:]]
             return self.rt("printf", [fmt, *rest]), self.INT
         if meth == "fprintf":
             stream, _ = arg(0)
+            if len(args) >= 2 and isinstance(args[1], c_ast.Constant) and args[1].type == "string":
+                raw = decode_string(args[1].value)
+                fname, lit = self._intern_fmt(raw)
+                rest = [self.vararg(*self.gen_expr(a)) for a in args[2:]]
+                if lit is not None and not rest:
+                    return self.rt("write_lit", [stream, self.const(lit)]), self.INT
+                if fname is not None:
+                    return self.rt("fprintf_p", [stream, self.nm(fname), *rest]), self.INT
+                return self.rt("fprintf", [stream, self.const(raw), *rest]), self.INT
             fmt, _ = arg(1)
             rest = [self.vararg(*self.gen_expr(a)) for a in args[2:]]
             return self.rt("fprintf", [stream, fmt, *rest]), self.INT
         if meth == "sprintf":
             dst = narg(0, CP)
+            if len(args) >= 2 and isinstance(args[1], c_ast.Constant) and args[1].type == "string":
+                raw = decode_string(args[1].value)
+                fname, _ = self._intern_fmt(raw)
+                rest = [self.vararg(*self.gen_expr(a)) for a in args[2:]]
+                if fname is not None:
+                    return self.rt("sprintf_p", [dst, self.nm(fname), *rest]), self.INT
+                return self.rt("sprintf", [dst, self.const(raw), *rest]), self.INT
             fmt, _ = arg(1)
             rest = [self.vararg(*self.gen_expr(a)) for a in args[2:]]
             return self.rt("sprintf", [dst, fmt, *rest]), self.INT
         if meth == "snprintf":
             dst = narg(0, CP)
             n = narg(1, self.SIZE)
+            if len(args) >= 3 and isinstance(args[2], c_ast.Constant) and args[2].type == "string":
+                raw = decode_string(args[2].value)
+                fname, _ = self._intern_fmt(raw)
+                rest = [self.vararg(*self.gen_expr(a)) for a in args[3:]]
+                if fname is not None:
+                    return self.rt("snprintf_p", [dst, n, self.nm(fname), *rest]), self.INT
+                return self.rt("snprintf", [dst, n, self.const(raw), *rest]), self.INT
             fmt, _ = arg(2)
             rest = [self.vararg(*self.gen_expr(a)) for a in args[3:]]
             return self.rt("snprintf", [dst, n, fmt, *rest]), self.INT
         if meth == "puts":
+            if args and isinstance(args[0], c_ast.Constant) and args[0].type == "string":
+                return self.rt("puts_lit", [self.const(decode_string(args[0].value) + b"\n")]), self.INT
             return self.rt("puts", [narg(0, CP)]), self.INT
         if meth == "putchar":
             return self.rt("putchar", [narg(0, self.INT)]), self.INT
@@ -3131,6 +3207,8 @@ class Compiler:
         if meth == "fgets":
             return self.rt("fgets", [narg(0, CP), narg(1, self.INT), arg(2)[0]]), CP
         if meth == "fputs":
+            if len(args) >= 2 and isinstance(args[0], c_ast.Constant) and args[0].type == "string":
+                return self.rt("fputs_lit", [self.const(decode_string(args[0].value)), arg(1)[0]]), self.INT
             return self.rt("fputs", [narg(0, CP), arg(1)[0]]), self.INT
         if meth == "ungetc":
             return self.rt("ungetc", [narg(0, self.INT), arg(1)[0]]), self.INT
@@ -4428,7 +4506,14 @@ class Compiler:
             )
             for blob, name in self._str_pool.items()
         ]
-        rest = str_stmts + self.funcs_ast + self._preamble_ftab() + self.inits
+        fmt_stmts: list[ast.stmt] = [
+            ast.Assign(
+                targets=[self.nm(name, ast.Store())],
+                value=self._ast_parsed_fmt(parsed),
+            )
+            for name, parsed in self._fmt_pool.values()
+        ]
+        rest = str_stmts + fmt_stmts + self.funcs_ast + self._preamble_ftab() + self.inits
         used_names: set[str] = set()
         for _st in rest:
             for _n in ast.walk(_st):
@@ -4552,6 +4637,8 @@ class Compiler:
                     value=self.const(False),
                 )
             )
+        if self.line_buffered:
+            got.append(ast.Expr(value=self.rt("set_line_buffered", [self.const(True)])))
         mem_names = [
             "_rb", "_wb", "_rB", "_wB", "_rh", "_wh", "_rH", "_wH",
             "_ri", "_wi", "_rI", "_wI", "_rq", "_wq", "_rQ", "_wQ",
@@ -5750,6 +5837,7 @@ def compile_c(
     trap: bool = False,
     asan: bool = True,
     float_eval: str = "float",
+    line_buffered: bool = False,
 ) -> Compiled:
     pp = PP(mlong=mlong, includes=list(include_dirs or []))
     for d in defines or []:
@@ -5771,7 +5859,7 @@ def compile_c(
         except c_parser.ParseError:
             raise CError(f"{filename}: error: {e}") from e
         pre = fixed
-    comp = Compiler(mlong=mlong, trap=trap, asan=asan, float_eval=float_eval)
+    comp = Compiler(mlong=mlong, trap=trap, asan=asan, float_eval=float_eval, line_buffered=line_buffered)
     comp.file = filename
     try:
         mod = comp.build(tree)
@@ -5883,22 +5971,36 @@ def _mangle_tu_statics(tree: c_ast.FileAST, prefix: str) -> None:
 
 
 _COMPACT_RT_CACHE: str | None = None
+_COMPACT_STDIO_CACHE: str | None = None
+_STDIO_PUBLIC = {"FileObj", "Stdio", "BUF_SIZE", "parse_fmt", "format_parsed", "format_c"}
+
+
+def _crt_stdio_path():
+    from pathlib import Path
+    return Path(__file__).resolve().parents[2] / "crt" / "stdio.py"
 
 
 def make_standalone(python_src: str, *, compact: bool = False) -> str:
-    """Embed cpyast/rt.py into a generated Python script so it runs without PYTHONPATH."""
-    global _COMPACT_RT_CACHE
+    """Embed crt/stdio.py and cpyast/rt.py into a generated Python script so it runs without PYTHONPATH."""
+    global _COMPACT_RT_CACHE, _COMPACT_STDIO_CACHE
     from pathlib import Path
 
     if compact:
-        if _COMPACT_RT_CACHE is None:
+        if _COMPACT_STDIO_CACHE is None or _COMPACT_RT_CACHE is None:
             from .compact import compact_python
 
+            raw_stdio = _crt_stdio_path().read_text(encoding="utf-8")
+            _COMPACT_STDIO_CACHE = compact_python(raw_stdio, preserve_globals=_STDIO_PUBLIC, is_runtime=True)
             raw_rt = Path(__file__).with_name("rt.py").read_text(encoding="utf-8")
             _COMPACT_RT_CACHE = compact_python(raw_rt, is_runtime=True)
+        stdio_src = _COMPACT_STDIO_CACHE
         rt_src = _COMPACT_RT_CACHE
         prelude = (
             "import sys as _s,types as _t\n"
+            "if'crt.stdio'not in _s.modules:\n"
+            " _p=_t.ModuleType('crt');_m=_t.ModuleType('crt.stdio')\n"
+            f" exec(compile({stdio_src!r},'<crt.stdio>','exec'),_m.__dict__)\n"
+            " _p.stdio=_m;_s.modules['crt']=_p;_s.modules['crt.stdio']=_m\n"
             "if'cpyast.rt'not in _s.modules:\n"
             " _m=_t.ModuleType('cpyast.rt')\n"
             f" exec(compile({rt_src!r},'<cpyast.rt>','exec'),_m.__dict__)\n"
@@ -5907,10 +6009,18 @@ def make_standalone(python_src: str, *, compact: bool = False) -> str:
         )
         return prelude + python_src
 
+    stdio_src = _crt_stdio_path().read_text(encoding="utf-8")
     rt_src = Path(__file__).with_name("rt.py").read_text(encoding="utf-8")
     prelude = (
-        "# standalone bundle generated by cpyast (embedded cpyast.rt)\n"
+        "# standalone bundle generated by cpyast (embedded crt.stdio + cpyast.rt)\n"
         "import sys as _st_sys, types as _st_types\n"
+        'if "crt.stdio" not in _st_sys.modules:\n'
+        '    _st_pkg = _st_types.ModuleType("crt")\n'
+        '    _st_smod = _st_types.ModuleType("crt.stdio")\n'
+        f"    exec(compile({stdio_src!r}, '<crt.stdio>', 'exec'), _st_smod.__dict__)\n"
+        '    _st_pkg.stdio = _st_smod\n'
+        '    _st_sys.modules["crt"] = _st_pkg\n'
+        '    _st_sys.modules["crt.stdio"] = _st_smod\n'
         'if "cpyast.rt" not in _st_sys.modules:\n'
         '    _st_mod = _st_types.ModuleType("cpyast.rt")\n'
         f"    exec(compile({rt_src!r}, '<cpyast.rt>', 'exec'), _st_mod.__dict__)\n"
@@ -5963,6 +6073,7 @@ def compile_files(
     asan: bool = True,
     float_eval: str = "float",
     standalone: bool = False,
+    line_buffered: bool = False,
 ) -> Compiled:
     if len(units) == 1:
         compiled = compile_c(
@@ -5975,6 +6086,7 @@ def compile_files(
             trap=trap,
             asan=asan,
             float_eval=float_eval,
+            line_buffered=line_buffered,
         )
         if standalone:
             compiled = Compiled(
@@ -6002,7 +6114,7 @@ def compile_files(
         combined_ext.extend(tree.ext)
         pres.append(pre)
     merged = c_ast.FileAST(combined_ext)
-    comp = Compiler(mlong=mlong, trap=trap, asan=asan, float_eval=float_eval)
+    comp = Compiler(mlong=mlong, trap=trap, asan=asan, float_eval=float_eval, line_buffered=line_buffered)
     comp.file = units[0][1]
     mod = comp.build(merged)
     try:

@@ -1401,5 +1401,15 @@
    "_rt.cstr(": 3
   },
   "max_rss_mb": 48
+ },
+ {
+  "name": "printf_fmt",
+  "src": "c/printf_fmt.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/printf_fmt.out",
+  "expect_rc": 0
  }
 ]
