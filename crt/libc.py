@@ -587,6 +587,47 @@ class Libc:
             return 1
         return os.system(self._rc(cmd).decode("latin1"))
 
+    def getcwd(self, buf, size):
+        cwd = os.getcwd().encode("latin1", "replace") + b"\0"
+        if not buf:
+            buf = self._malloc(max(len(cwd), int(size)))
+        elif len(cwd) > int(size):
+            self._set_errno(34)  # ERANGE
+            return 0
+        self._wb(buf, cwd)
+        return buf
+
+    def realpath(self, path, resolved):
+        try:
+            p = os.path.realpath(self._rc(path).decode("latin1"), strict=True)
+        except (OSError, TypeError):
+            try:
+                p = os.path.realpath(self._rc(path).decode("latin1"))
+                if not os.path.exists(p):
+                    self._set_errno(2)
+                    return 0
+            except OSError as e:
+                return 0 if self._err(e) else 0
+        b = p.encode("latin1", "replace") + b"\0"
+        if not resolved:
+            resolved = self._malloc(max(len(b), 4096))
+        self._wb(resolved, b)
+        return resolved
+
+    def remove(self, path):
+        p = self._rc(path).decode("latin1")
+        try:
+            if os.path.isdir(p):
+                os.rmdir(p)
+            else:
+                os.unlink(p)
+            return 0
+        except OSError as e:
+            return self._err(e)
+
+    def fdopen(self, fd, mode):
+        return self.stdio.fdopen(fd, self._rc(mode).decode("latin1"))
+
     # --- string.h / strings.h extras -----------------------------------------------------
 
     def _tok_step(self, p, delim):

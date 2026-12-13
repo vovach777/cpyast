@@ -195,10 +195,18 @@ LIBC_SIG = {
     "access": ("si", "i"), "_exit": ("i", "v"), "system": ("s", "i"),
     "strtok": ("ss", "s"), "strtok_r": ("ssp", "s"), "strcasecmp": ("ss", "i"),
     "strncasecmp": ("ssz", "i"), "strndup": ("sz", "s"),
+    "getcwd": ("sz", "s"), "realpath": ("ss", "s"), "remove": ("s", "i"), "fdopen": ("is", "p"),
 }
 
 BUILTIN_FUNCS = {
     "index": "strchr",
+    "ldexpl": "m_ldexp",
+    "ldexpf": "m_ldexp",
+    "strtold": "strtod",
+    "strtof": "strtod",
+    "longjmp": "longjmp",
+    "_longjmp": "longjmp",
+    "siglongjmp": "longjmp",
     "rindex": "strrchr",
     "printf": "printf",
     "fprintf": "fprintf",
@@ -412,6 +420,8 @@ class Compiler:
         # the inner one-shot loop so a for/do increment or test still runs.
         self.loops: list = []
         self.loop_i = 0
+        self._sj_subst: dict[int, str] = {}   # setjmp(...) call node id -> Python name of its value
+        self._sj_i = 0
         # simple_mode is set only while lowering a function whose every goto is
         # a forward edge to an enclosing block. It must stay false for every
         # other function: those paths have to match v7 byte for byte.
@@ -604,7 +614,12 @@ class Compiler:
                 if bs == 0 and d.name:
                     self.err("zero width for named bit-field", d)
             elif not d.name:
-                self.err("unnamed aggregate member is not supported", d)
+                # C11 anonymous struct/union member: its fields are found through it (_field)
+                if not self._is_agg(self.resolve(fty)):
+                    self.err("unnamed aggregate member is not supported", d)
+                self.anon_i += 1
+                raw.append((f"__anon{self.anon_i}", fty, None))
+                continue
             raw.append((d.name, fty, bs))
         size, align, fields = self._layout(kind, raw)
         done = Ty(kind, name=tname, fields=fields, size=size, align=align)
@@ -741,7 +756,7 @@ class Compiler:
 
     def _fn_ref(self, sym: Sym) -> ast.expr:
         self.uses_ftab = True
-        if sym.builtin in BUILTIN_FUNCS.values() or sym.name in BUILTIN_FUNCS:
+        if sym.kind == "builtin" and (sym.builtin in BUILTIN_FUNCS.values() or sym.name in BUILTIN_FUNCS):
             meth = BUILTIN_FUNCS.get(sym.name) or sym.builtin
             assert meth
             key = f"__rt_{meth}"
@@ -778,8 +793,23 @@ class Compiler:
         for f in ty.fields:
             if f[0] == fname:
                 return self.resolve(f[1]), f[2], (f[3] if len(f) > 3 else None)
+        hit = self._anon_field(ty, fname)
+        if hit is not None:
+            return hit
         self.err(f"no member named '{fname}'", node)
         raise AssertionError
+
+    def _anon_field(self, ty: Ty, fname: str) -> tuple[Ty, int, tuple[int, int] | None] | None:
+        for f in ty.fields:
+            if isinstance(f[0], str) and f[0].startswith("__anon"):
+                sub = self.resolve(f[1])
+                for g in sub.fields:
+                    if g[0] == fname:
+                        return self.resolve(g[1]), f[2] + g[2], (g[3] if len(g) > 3 else None)
+                deep = self._anon_field(sub, fname)
+                if deep is not None:
+                    return deep[0], f[2] + deep[1], deep[2]
+        return None
 
     def _member_lv(self, base: ast.expr, fty: Ty, off: int, bf: tuple[int, int] | None = None) -> LV:
         fty = self.resolve(fty)
@@ -1723,7 +1753,12 @@ class Compiler:
             i -= 1
         num, suf = s[:i], s[i:].lower()
         try:
-            val = int(num, 0)
+            if len(num) > 1 and num[0] == "0" and num[1].isdigit():
+                val = int(num, 8)       # C octal: 0666 (Python's int(..., 0) wants 0o)
+            elif num[:2] in ("0b", "0B"):
+                val = int(num[2:], 2)
+            else:
+                val = int(num, 0)
         except ValueError:
             self.err(f"bad integer constant {tok}", node)
             raise
@@ -1804,7 +1839,9 @@ class Compiler:
                     return self.sizeof(self.type_of(node.expr))
                 if isinstance(node.expr, c_ast.ID):
                     return self.sizeof(self.lookup(node.expr.name, node).ty)
-                self.err("sizeof is too complex here", node)
+                # sizeof expr: only its type matters; the generated code is dropped
+                _e, ety = self.gen_expr(node.expr, decay=False)
+                return self.sizeof(ety)
             v = self.const_eval(node.expr)
             if node.op == "+":
                 return v
@@ -1929,9 +1966,16 @@ class Compiler:
                 return expr
             if src.kind == "int" and isinstance(expr, ast.Constant) and expr.value == 0:
                 return self.const(0)
+            if src.kind == "int":
+                # integer -> pointer: the address bits (LP64), as gcc. A pointer is an
+                # integer in both memory models (flat offset / tagged block address)
+                return self.mask_n(self.convert(expr, src, self.ULONG, True, node), 64)
             self.err(f"cannot convert {src.pretty()} to {dst.pretty()}", node)
         if src.kind == "ptr" and dst.kind == "int":
-            self.err("pointer to integer conversion is not in this milestone", node)
+            # pointer -> integer: the address as unsigned long, then to the target width
+            if dst.name == "_Bool":
+                return ast.IfExp(test=expr, body=self.const(1), orelse=self.const(0))
+            return self.convert(expr, self.ULONG, dst, True, node)
         if src.kind == "int" and dst.kind == "int":
             return self.conv_int(expr, src, dst, explicit)
         if src.kind == "void":
@@ -2262,6 +2306,10 @@ class Compiler:
         if isinstance(node, c_ast.Assignment):
             return self.gen_assign(node)
         if isinstance(node, c_ast.FuncCall):
+            if id(node) in self._sj_subst:
+                return self.nm(self._sj_subst[id(node)]), self.INT
+            if self._is_setjmp_call(node):
+                self.err("setjmp is supported only in an if condition (if (setjmp(jb)) / if (!setjmp(jb)) / if (setjmp(jb) == 0))", node)
             return self.gen_call(node)
         if isinstance(node, c_ast.ExprList):
             parts = []
@@ -2286,18 +2334,21 @@ class Compiler:
             return expr, self.array(self.CHAR, len(blob))
         if node.type == "char":
             return self.const(decode_char(node.value)), self.INT
-        if node.type in ("float", "double"):
+        if node.type in ("float", "double", "long double"):
             return self._gen_float_const(node)
         val, ty = self.classify_int(node.value, node)
         return self.const(val), ty
 
     def gen_id(self, node: c_ast.ID) -> tuple[ast.expr, Ty]:
+        if node.name in ("__func__", "__FUNCTION__", "__PRETTY_FUNCTION__") and self.scope.lookup(node.name) is None:
+            blob = (self.func or "").encode("latin1") + b"\x00"
+            return self._intern_str(blob), self.array(self.CHAR, len(blob))
         sym = self.lookup(node.name, node)
         if sym.kind == "builtin" and sym.builtin in BUILTIN_OBJS.values():
             return self.rt_attr(sym.builtin), sym.ty
         if sym.kind == "enum":
             return self.const(int(sym.init)), self.INT
-        if sym.kind == "func" or sym.builtin in BUILTIN_FUNCS.values() or sym.name in BUILTIN_FUNCS:
+        if sym.kind == "func" or (sym.kind == "builtin" and (sym.builtin in BUILTIN_FUNCS.values() or sym.name in BUILTIN_FUNCS)):
             return self._fn_ref(sym), sym.ty
         if sym.escaped and sym.ty.kind in ("int", "ptr"):
             return self._tag_load(self._mem_rd(self.nm(sym.py), sym.ty), sym.ty), sym.ty
@@ -2386,9 +2437,12 @@ class Compiler:
             return self.sizeof(lv.ty)
         if isinstance(node, c_ast.Constant) and node.type == "string":
             return len(decode_string(node.value)) + 1
-        # Fallback: generate nothing, ask type via a throwaway? Keep it strict.
-        self.err("this sizeof operand is not supported yet", node)
-        raise AssertionError
+        # Any other operand: only its type is needed; the generated code is dropped,
+        # so the operand is not evaluated (C 6.5.3.4; no VLAs here)
+        _e, ety = self.gen_expr(node, decay=False)
+        if ety.kind == "func":
+            self.err("sizeof of a function", node)
+        return self.sizeof(ety)
 
     def gen_binary(self, node: c_ast.BinaryOp) -> tuple[ast.expr, Ty]:
         op = node.op
@@ -3000,7 +3054,9 @@ class Compiler:
         args = list(node.args.exprs) if node.args else []
         if isinstance(node.name, c_ast.ID):
             sym = self.lookup(node.name.name, node)
-            if sym.name in BUILTIN_FUNCS or sym.builtin:
+            # only the builtin itself: a local / parameter / user function may share
+            # a libc name (a function pointer called 'write', a parameter 'index')
+            if sym.kind == "builtin" and (sym.name in BUILTIN_FUNCS or sym.builtin):
                 meth = BUILTIN_FUNCS.get(sym.name) or sym.builtin
                 assert meth
                 return self.gen_builtin(meth, args, node)
@@ -3340,6 +3396,8 @@ class Compiler:
             return self.rt(meth, [narg(0, self.DOUBLE), arg(1)[0]]), self.DOUBLE
         if meth in ("m_isnan", "m_isinf"):
             return self.rt(meth, [narg(0, self.DOUBLE)]), self.INT
+        if meth == "longjmp":
+            return self.rt("longjmp", [narg(0, VP), narg(1, self.INT)]), self.VOID
         if meth.startswith("lc_") and meth[3:] in LIBC_SIG:
             kinds, ret = LIBC_SIG[meth[3:]]
             K = {"i": self.INT, "u": self.UINT, "l": self.LONG, "z": self.SIZE, "p": VP, "s": CP,
@@ -3525,7 +3583,70 @@ class Compiler:
             if sym.ty.kind in ("ptr", "arr"):
                 self.ptr_ge0.discard(sym.py)
 
+    @staticmethod
+    def _is_setjmp_call(node: c_ast.Node) -> bool:
+        return (isinstance(node, c_ast.FuncCall) and isinstance(node.name, c_ast.ID)
+                and node.name.name in ("setjmp", "_setjmp", "__builtin_setjmp"))
+
+    def _find_setjmp(self, node: c_ast.Node | None) -> c_ast.FuncCall | None:
+        if node is None:
+            return None
+        if self._is_setjmp_call(node):
+            return node  # type: ignore[return-value]
+        for _n, ch in node.children():
+            hit = self._find_setjmp(ch)
+            if hit is not None:
+                return hit
+        return None
+
+    def gen_if_setjmp(self, node: c_ast.If, sj: c_ast.FuncCall) -> list[ast.stmt]:
+        """if (... setjmp(jb) ...) A else B:
+            _sjb = jb; _sjv = 0
+            while True:
+                try: if cond(_sjv): A else: B
+                except LongJmp as e: if e.buf != _sjb: raise; _sjv = e.val or 1; continue
+                break
+        longjmp(jb, v) raises LongJmp(jb, v); the if is re-run with setjmp() == v.
+        Values of locals are those at longjmp time (as if every local were volatile)."""
+        for part in (node.iftrue, node.iffalse):
+            br, co = self._body_flow(part)
+            if (br or co) and self.loops:
+                self.err("break/continue out of an if (setjmp(...)) is not supported", node)
+        if not sj.args or not sj.args.exprs:
+            self.err("setjmp needs a jmp_buf", sj)
+        self._sj_i += 1
+        vb, vv = f"_sjb{self._sj_i}", f"_sjv{self._sj_i}"
+        self.used_py.update((vb, vv))
+        jb, _ = self.gen_expr(sj.args.exprs[0])
+        self._sj_subst[id(sj)] = vv
+        try:
+            inner = self.gen_if(node)
+        finally:
+            del self._sj_subst[id(sj)]
+        E = ast.Name(id="_sje", ctx=ast.Load())
+        handler = ast.ExceptHandler(
+            type=ast.Attribute(value=self.nm("_rt"), attr="LongJmp", ctx=ast.Load()),
+            name="_sje",
+            body=[
+                ast.If(test=ast.Compare(left=ast.Attribute(value=E, attr="buf", ctx=ast.Load()),
+                                        ops=[ast.NotEq()], comparators=[self.nm(vb)]),
+                       body=[ast.Raise()], orelse=[]),
+                ast.Assign(targets=[ast.Name(id=vv, ctx=ast.Store())],
+                           value=ast.BoolOp(op=ast.Or(), values=[
+                               ast.Attribute(value=E, attr="val", ctx=ast.Load()), ast.Constant(1)])),
+                ast.Continue(),
+            ])
+        loop = ast.While(test=ast.Constant(True), body=[
+            ast.Try(body=inner, handlers=[handler], orelse=[], finalbody=[]),
+            ast.Break()], orelse=[])
+        return [ast.Assign(targets=[ast.Name(id=vb, ctx=ast.Store())], value=jb),
+                ast.Assign(targets=[ast.Name(id=vv, ctx=ast.Store())], value=ast.Constant(0)),
+                loop]
+
     def gen_if(self, node: c_ast.If) -> list[ast.stmt]:
+        sj = self._find_setjmp(node.cond)
+        if sj is not None and id(sj) not in self._sj_subst:
+            return self.gen_if_setjmp(node, sj)
         ce, ct = self.gen_expr(node.cond)
         saved = set(self.ptr_ge0)
         body = self.as_body(node.iftrue)
@@ -4513,16 +4634,15 @@ class Compiler:
 
     def build(self, tree: c_ast.FileAST) -> ast.Module:
         for ext in tree.ext or []:
+            if isinstance(ext, (c_ast.FuncDef, c_ast.Decl)):
+                _walk_addr(ext, self.escapes)
+        # Typedefs, tags and every global / prototype in source order, before
+        # bodies: a typedef that lays out an aggregate by value sees the tags
+        # defined above it, and calls and escapes see a complete symbol table.
+        for ext in tree.ext or []:
             if isinstance(ext, c_ast.Typedef):
                 self.typedefs[ext.name] = self.type_of(ext.type)
-            elif isinstance(ext, c_ast.FuncDef):
-                _walk_addr(ext, self.escapes)
             elif isinstance(ext, c_ast.Decl):
-                _walk_addr(ext, self.escapes)
-        # Register every global / prototype before bodies, so calls and
-        # escapes see a complete symbol table.
-        for ext in tree.ext or []:
-            if isinstance(ext, c_ast.Decl):
                 self.register_global(ext)
             elif isinstance(ext, c_ast.FuncDef):
                 self.register_func(ext)
@@ -4969,7 +5089,14 @@ class Compiler:
                     walk(ch, child_loops, switches, ifs, sw_depth, depth + 1)
                 return
             if isinstance(node, c_ast.If):
-                child_ifs = ifs | {id(node)}
+                # the branch matters: a label in the else of the goto's own if is not
+                # in an enclosing block (goto into a sibling branch needs the FSM)
+                walk(node.cond, loops, switches, ifs, sw_depth, depth)
+                walk(node.iftrue, loops, switches, ifs | {(id(node), 1)}, sw_depth, depth)
+                walk(node.iffalse, loops, switches, ifs | {(id(node), 2)}, sw_depth, depth)
+                return
+            if isinstance(node, c_ast.Compound):
+                child_ifs = ifs | {(id(node), 0)}
                 for _, ch in node.children():
                     walk(ch, loops, switches, child_ifs, sw_depth, depth)
                 return
@@ -5113,6 +5240,7 @@ class Compiler:
     def _emit_fsm(self, fn: c_ast.FuncDef) -> list[ast.stmt]:
         self.simple_mode = False
         self._fsm_reset()
+        self._fsm_prologue: list[ast.stmt] = []
         entry = self._fsm_new()
         self._fsm_open_at(entry)
         if isinstance(fn.body, c_ast.Compound):
@@ -5147,7 +5275,7 @@ class Compiler:
                     orelse=orelse,
                 )
             ]
-        return [
+        return self._fsm_prologue + [
             ast.Assign(targets=[self.nm(self._pc, ast.Store())], value=self.const(0)),
             ast.While(test=self.const(True), body=orelse, orelse=[]),
         ]
@@ -5202,6 +5330,13 @@ class Compiler:
         if isinstance(node, c_ast.DeclList):
             for d in node.decls:
                 self._fsm_stmt(d)
+            return
+        if (isinstance(node, c_ast.Decl) and node.init is None and node.name
+                and not isinstance(node.type, c_ast.FuncDecl)
+                and not set(node.storage or []) & {"static", "extern", "typedef"}):
+            # a goto may jump past the declaration into its block (C allows it):
+            # the object (slot for &x, array, struct) is created at function entry
+            self._fsm_prologue.extend(self._gen_stmt_core(node))
             return
         self._fsm_add(self.apply_line(node, self._gen_stmt_core(node)))
 

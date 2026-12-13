@@ -864,6 +864,23 @@ class Stdio:
         self._files[fid] = FileObj("file", fh)
         return fid
 
+    def fdopen(self, fd, mode):
+        m = self._read_cstr(mode).decode("latin1") if not isinstance(mode, str) else mode
+        if "b" not in m:
+            m += "b"
+        fd = int(fd)
+        if fd in (0, 1, 2):
+            return {0: 1, 1: 2, 2: 3}[fd]
+        try:
+            fh = os.fdopen(fd, m)
+        except OSError as exc:
+            self._set_errno(exc.errno or 9)
+            return 0
+        fid = self._next_fid
+        self._next_fid += 1
+        self._files[fid] = FileObj("file", fh)
+        return fid
+
     def fclose(self, f):
         fo = self._fobj(f)
         if fo is not None and fo.fh is not None:

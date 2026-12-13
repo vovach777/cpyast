@@ -93,6 +93,15 @@ class Flow(Exception):
         self.target = target
 
 
+class LongJmp(Exception):
+    """longjmp(buf, val): unwinds to the if (setjmp(buf)) that armed buf."""
+
+    def __init__(self, buf: int, val: int):
+        super().__init__("longjmp")
+        self.buf = buf
+        self.val = val
+
+
 class RTError(Exception):
     def __init__(self, message: str):
         super().__init__(message)
@@ -101,6 +110,7 @@ class RTError(Exception):
 
 class RT:
     Flow = Flow
+    LongJmp = LongJmp
     abi_triplet: str = ABI_TRIPLET
     current: RT | None = None
 
@@ -1911,6 +1921,9 @@ class RT:
     def clabs(self, v: int) -> int:
         return self.cabs(v)
 
+    def longjmp(self, buf: int, val: int) -> None:
+        raise LongJmp(buf, int(val))
+
     def _exit_noflush(self, code: int) -> None:
         """_exit(): what stdio holds is lost, as in C."""
         del self._stdio._out[:]
@@ -2368,6 +2381,7 @@ LIBC_NAMES = (
     "write", "read", "usleep", "sleep", "nanosleep", "getpid", "getppid", "getuid", "geteuid",
     "getgid", "isatty", "open", "creat", "close", "lseek", "unlink", "access", "_exit", "system",
     "strtok", "strtok_r", "strcasecmp", "strncasecmp", "strndup",
+    "getcwd", "realpath", "remove", "fdopen",
 )
 
 

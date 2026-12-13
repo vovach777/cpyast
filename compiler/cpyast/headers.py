@@ -97,6 +97,8 @@ int fscanf(FILE *stream, const char *fmt, ...);
 char *gets(char *s);
 int getc(FILE *stream);
 int putc(int c, FILE *stream);
+FILE *fdopen(int fd, const char *mode);
+int remove(const char *path);
 int puts(const char *s);
 int putchar(int c);
 int getchar(void);
@@ -159,6 +161,9 @@ void qsort(void *base, unsigned long nmemb, unsigned long size, int (*compar)(co
 void *bsearch(const void *key, const void *base, unsigned long nmemb, unsigned long size, int (*compar)(const void *, const void *));
 char *getenv(const char *name);
 int system(const char *cmd);
+char *realpath(const char *path, char *resolved);
+long double strtold(const char *s, char **end);
+float strtof(const char *s, char **end);
 #define NULL 0
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
@@ -257,6 +262,8 @@ double trunc(double x);
 double modf(double x, double *iptr);
 double frexp(double x, int *exp);
 double ldexp(double x, int exp);
+long double ldexpl(long double x, int exp);
+float ldexpf(float x, int exp);
 double fmin(double x, double y);
 double fmax(double x, double y);
 int isnan(double x);
@@ -408,6 +415,7 @@ int close(int fd);
 off_t lseek(int fd, off_t off, int whence);
 int unlink(const char *path);
 int access(const char *path, int mode);
+char *getcwd(char *buf, size_t size);
 void _exit(int code);
 """,
         "fcntl.h": """
@@ -469,6 +477,16 @@ char *index(const char *s, int c);
 char *rindex(const char *s, int c);
 int strcasecmp(const char *a, const char *b);
 int strncasecmp(const char *a, const char *b, size_t n);
+""",
+        "setjmp.h": """
+typedef long jmp_buf[8];
+typedef long sigjmp_buf[8];
+int setjmp(jmp_buf env);
+int _setjmp(jmp_buf env);
+void longjmp(jmp_buf env, int val);
+void _longjmp(jmp_buf env, int val);
+void siglongjmp(sigjmp_buf env, int val);
+#define sigsetjmp(env, save) setjmp(env)
 """,
         "errno.h": """
 int *__cpyast_errno_loc(void);

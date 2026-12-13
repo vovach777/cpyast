@@ -97,6 +97,20 @@ class PP:
             name, val = spec.split("=", 1)
         else:
             name, val = spec, "1"
+        if "(" in name and name.endswith(")") and _is_id(name[:name.index("(")]):
+            # -D'NAME(args)=body' as gcc: a function-like macro
+            pp = self
+
+            class _St:
+                def __init__(self):
+                    self.pp = pp
+
+                def error(self, msg, fn, ln):
+                    raise PreprocessError(f"bad -D '{spec}': {msg}", "<cli>", 1)
+
+            _do_define(_St(), name + " " + val, "<cli>", 1)
+            self.undefs.discard(name[:name.index("(")])
+            return
         if not _is_id(name):
             raise PreprocessError(f"bad -D '{spec}'", "<cli>", 1)
         self.defs[name] = Macro(name, _lex(val) if val else [], None, False)
@@ -492,6 +506,9 @@ def _protected(mac: Macro) -> set[str]:
     return prot
 
 
+_PAINT = "\x01"   # prefix of a macro name that may not expand any more ("painted blue")
+
+
 def _expand_tokens(
     st: State,
     toks: list[str],
@@ -500,6 +517,20 @@ def _expand_tokens(
     final: bool = True,
     disabled: set[str] | None = None,
 ) -> list[str]:
+    out = _expand_painted(st, toks, filename, lineno, final, disabled)
+    return [x[1:] if x[:1] == _PAINT else x for x in out]
+
+
+def _expand_painted(
+    st: State,
+    toks: list[str],
+    filename: str,
+    lineno: int,
+    final: bool = True,
+    disabled: set[str] | None = None,
+) -> list[str]:
+    """Expansion with painted tokens kept: a name blocked by its hide set stays
+    blocked through argument substitution and rescans (C 6.10.3.4p2)."""
     paint = disabled or set()
     hides = [set(paint) for _ in toks]
     i = 0
@@ -517,7 +548,7 @@ def _expand_tokens(
             continue
         mac = st.pp.defs.get(t) if _is_id(t) and t not in hide else None
         if mac is None:
-            out.append(t)
+            out.append(_PAINT + t if _is_id(t) and t in hide and t in st.pp.defs else t)
             i += 1
             continue
         if mac.params is None:
@@ -539,6 +570,7 @@ def _expand_tokens(
             out.append(t)
             i += 1
             continue
+        lp = j
         try:
             args, j = _read_args(st, toks, j, filename, lineno)
         except _NeedMore:
@@ -568,6 +600,11 @@ def _expand_tokens(
             if len(mac.params) == 0:
                 args = []
         prot = _protected(mac)
+        # Prosser: arguments keep their own hide sets (here: what all tokens of the
+        # call share), the result is painted with HS(name) & HS(')') | {name} --
+        # not the name's whole hide set, or F(G(x)) inside G's expansion breaks
+        arg_hide = set.intersection(*hides[lp:j]) if j > lp else set(hide)
+        res_hide = (hide & hides[j - 1]) | {t}
         exp_args: list[list[str]] = []
         for ai, arg in enumerate(args):
             pname = mac.params[ai] if mac.params and ai < len(mac.params) else ""
@@ -575,11 +612,11 @@ def _expand_tokens(
                 exp_args.append(arg)
             else:
                 exp_args.append(
-                    _expand_tokens(st, arg, filename, lineno, final=True, disabled=hide)
+                    _expand_painted(st, arg, filename, lineno, final=True, disabled=arg_hide)
                 )
         subst = _substitute(mac, exp_args)
         toks = subst + toks[j:]
-        hides = [hide | {t} for _ in subst] + hides[j:]
+        hides = [set(res_hide) for _ in subst] + hides[j:]
         i = 0
     return out
 
@@ -913,6 +950,8 @@ def _cpp_number(tok: str) -> int:
         i -= 1
     num = s[:i] or "0"
     try:
+        if len(num) > 1 and num[0] == "0" and num[1].isdigit():
+            return int(num, 8)      # C octal in #if: 010 == 8
         return int(num, 0)
     except ValueError:
         return 0
