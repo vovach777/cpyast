@@ -60,7 +60,8 @@ Fast mode (no memory sanitizer, `-O0`) is the default. Unknown options print an 
 | `research/claude/suite/` | suite source: probes by topic and `make_suite.py` (needs gcc and an otcc_py checkout for palic89) |
 | `research/argon/opt_list/` | `opt_list.py`, `opt_views.py`, `palic89_file.c`, and reproducible `run_polygon.sh` |
 | `stand/` | web playground UI (TanStack Start) over `cpyast.py --json` |
+| `crt/` | C library shared by cpyast, otcc_py and pcc: `stdio.py` (printf core, buffering, FILE*), `libc.py` (scanf/fscanf/gets, `time.h`, `unistd.h`/`fcntl.h` passed to `os`/`time`, strtok, strcasecmp, …), each behind a small memory adapter |
 
-Not yet: most of the C library beyond stdio output, string, stdlib basics and math (`scanf`, `fgets`, `stdin`, `time.h`, `unistd.h`, …).
+C library pass-throughs (`crt/libc.py`) follow glibc where it shows: `write()` bypasses the stdout buffer, `_exit()` loses it, `struct tm`/`timeval`/`timespec` have the LP64 glibc layout, scanf returns EOF only on input failure before the first conversion. Test: `python3 compiler/tests/test_libc.py` (gcc vs cpyast in four modes). Not yet: `fork`/`exec`/`pipe`, `signal`, `setjmp`, `sys/stat.h`, `mmap`.
 
 Compiler written by Grok (xAI) with [vovach777](https://github.com/vovach777), December 2026; spec, test suite and checks by Claude.

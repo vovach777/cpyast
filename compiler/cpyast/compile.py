@@ -180,7 +180,26 @@ class Compiled:
     static_functions: set[str] = field(default_factory=set)
 
 
+# libc pass-throughs to crt/libc.py: name -> (argument kinds, return kind);
+# i int, u unsigned, l long, z size_t, p void *, s char *, d double, v void, * rest as is
+LIBC_SIG = {
+    "scanf": ("s*", "i"), "fscanf": ("ps*", "i"), "gets": ("s", "s"),
+    "time": ("p", "l"), "clock": ("", "l"), "difftime": ("ll", "d"),
+    "localtime": ("p", "p"), "gmtime": ("p", "p"), "localtime_r": ("pp", "p"), "gmtime_r": ("pp", "p"),
+    "mktime": ("p", "l"), "asctime": ("p", "s"), "ctime": ("p", "s"), "strftime": ("szsp", "z"),
+    "gettimeofday": ("pp", "i"), "clock_gettime": ("ip", "i"),
+    "write": ("ipz", "l"), "read": ("ipz", "l"), "usleep": ("u", "i"), "sleep": ("u", "u"),
+    "nanosleep": ("pp", "i"), "getpid": ("", "i"), "getppid": ("", "i"), "getuid": ("", "u"),
+    "geteuid": ("", "u"), "getgid": ("", "u"), "isatty": ("i", "i"), "open": ("si*", "i"),
+    "creat": ("su", "i"), "close": ("i", "i"), "lseek": ("ili", "l"), "unlink": ("s", "i"),
+    "access": ("si", "i"), "_exit": ("i", "v"), "system": ("s", "i"),
+    "strtok": ("ss", "s"), "strtok_r": ("ssp", "s"), "strcasecmp": ("ss", "i"),
+    "strncasecmp": ("ssz", "i"), "strndup": ("sz", "s"),
+}
+
 BUILTIN_FUNCS = {
+    "index": "strchr",
+    "rindex": "strrchr",
     "printf": "printf",
     "fprintf": "fprintf",
     "sprintf": "sprintf",
@@ -258,6 +277,7 @@ BUILTIN_FUNCS = {
     "frexp": "m_frexp",
     "ldexp": "m_ldexp",
     "fmin": "m_fmin",
+    **{_k: "lc_" + _k for _k in LIBC_SIG},
     "fmax": "m_fmax",
     "isnan": "m_isnan",
     "isinf": "m_isinf",
@@ -3320,6 +3340,20 @@ class Compiler:
             return self.rt(meth, [narg(0, self.DOUBLE), arg(1)[0]]), self.DOUBLE
         if meth in ("m_isnan", "m_isinf"):
             return self.rt(meth, [narg(0, self.DOUBLE)]), self.INT
+        if meth.startswith("lc_") and meth[3:] in LIBC_SIG:
+            kinds, ret = LIBC_SIG[meth[3:]]
+            K = {"i": self.INT, "u": self.UINT, "l": self.LONG, "z": self.SIZE, "p": VP, "s": CP,
+                 "d": self.DOUBLE}
+            out = []
+            for i, k in enumerate(kinds):
+                if k == "*":
+                    out += [self.gen_expr(a)[0] for a in args[i:]]
+                    break
+                if i >= len(args):
+                    break           # K&R-style short calls: the pass-through has defaults
+                out.append(narg(i, K[k]))
+            rty = {"v": self.VOID, **K}[ret]
+            return self.rt(meth, out), rty
         self.err(f"builtin {meth} is not wired", node)
         raise AssertionError
 
@@ -5989,9 +6023,17 @@ def _crt_stdio_path():
     return Path(__file__).resolve().parents[2] / "crt" / "stdio.py"
 
 
+def _crt_libc_path():
+    from pathlib import Path
+    return Path(__file__).resolve().parents[2] / "crt" / "libc.py"
+
+
+_COMPACT_LIBC_CACHE = None
+
+
 def make_standalone(python_src: str, *, compact: bool = False) -> str:
     """Embed crt/stdio.py and cpyast/rt.py into a generated Python script so it runs without PYTHONPATH."""
-    global _COMPACT_RT_CACHE, _COMPACT_STDIO_CACHE
+    global _COMPACT_RT_CACHE, _COMPACT_STDIO_CACHE, _COMPACT_LIBC_CACHE
     from pathlib import Path
 
     if compact:
@@ -6002,7 +6044,10 @@ def make_standalone(python_src: str, *, compact: bool = False) -> str:
             _COMPACT_STDIO_CACHE = compact_python(raw_stdio, preserve_globals=_STDIO_PUBLIC, is_runtime=True)
             raw_rt = Path(__file__).with_name("rt.py").read_text(encoding="utf-8")
             _COMPACT_RT_CACHE = compact_python(raw_rt, is_runtime=True)
+            raw_libc = _crt_libc_path().read_text(encoding="utf-8")
+            _COMPACT_LIBC_CACHE = compact_python(raw_libc, preserve_globals={"Libc", "CLOCKS_PER_SEC", "TM_SIZE"}, is_runtime=True)
         stdio_src = _COMPACT_STDIO_CACHE
+        libc_src = _COMPACT_LIBC_CACHE
         rt_src = _COMPACT_RT_CACHE
         prelude = (
             "import sys as _s,types as _t\n"
@@ -6010,6 +6055,10 @@ def make_standalone(python_src: str, *, compact: bool = False) -> str:
             " _p=_t.ModuleType('crt');_m=_t.ModuleType('crt.stdio')\n"
             f" exec(compile({stdio_src!r},'<crt.stdio>','exec'),_m.__dict__)\n"
             " _p.stdio=_m;_s.modules['crt']=_p;_s.modules['crt.stdio']=_m\n"
+            "if'crt.libc'not in _s.modules:\n"
+            " _m=_t.ModuleType('crt.libc')\n"
+            f" exec(compile({libc_src!r},'<crt.libc>','exec'),_m.__dict__)\n"
+            " _s.modules['crt'].libc=_m;_s.modules['crt.libc']=_m\n"
             "if'cpyast.rt'not in _s.modules:\n"
             " _m=_t.ModuleType('cpyast.rt')\n"
             f" exec(compile({rt_src!r},'<cpyast.rt>','exec'),_m.__dict__)\n"
@@ -6019,6 +6068,7 @@ def make_standalone(python_src: str, *, compact: bool = False) -> str:
         return prelude + python_src
 
     stdio_src = _crt_stdio_path().read_text(encoding="utf-8")
+    libc_src = _crt_libc_path().read_text(encoding="utf-8")
     rt_src = Path(__file__).with_name("rt.py").read_text(encoding="utf-8")
     prelude = (
         "# standalone bundle generated by cpyast (embedded crt.stdio + cpyast.rt)\n"
@@ -6030,6 +6080,11 @@ def make_standalone(python_src: str, *, compact: bool = False) -> str:
         '    _st_pkg.stdio = _st_smod\n'
         '    _st_sys.modules["crt"] = _st_pkg\n'
         '    _st_sys.modules["crt.stdio"] = _st_smod\n'
+        'if "crt.libc" not in _st_sys.modules:\n'
+        '    _st_lmod = _st_types.ModuleType("crt.libc")\n'
+        f"    exec(compile({libc_src!r}, '<crt.libc>', 'exec'), _st_lmod.__dict__)\n"
+        '    _st_sys.modules["crt"].libc = _st_lmod\n'
+        '    _st_sys.modules["crt.libc"] = _st_lmod\n'
         'if "cpyast.rt" not in _st_sys.modules:\n'
         '    _st_mod = _st_types.ModuleType("cpyast.rt")\n'
         f"    exec(compile({rt_src!r}, '<cpyast.rt>', 'exec'), _st_mod.__dict__)\n"

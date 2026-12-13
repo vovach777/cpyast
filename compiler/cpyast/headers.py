@@ -92,6 +92,11 @@ int vfprintf(FILE *stream, const char *fmt, void *ap);
 int vsprintf(char *str, const char *fmt, void *ap);
 int vsnprintf(char *str, unsigned long size, const char *fmt, void *ap);
 int sscanf(const char *str, const char *fmt, ...);
+int scanf(const char *fmt, ...);
+int fscanf(FILE *stream, const char *fmt, ...);
+char *gets(char *s);
+int getc(FILE *stream);
+int putc(int c, FILE *stream);
 int puts(const char *s);
 int putchar(int c);
 int getchar(void);
@@ -153,6 +158,7 @@ void srand(unsigned int seed);
 void qsort(void *base, unsigned long nmemb, unsigned long size, int (*compar)(const void *, const void *));
 void *bsearch(const void *key, const void *base, unsigned long nmemb, unsigned long size, int (*compar)(const void *, const void *));
 char *getenv(const char *name);
+int system(const char *cmd);
 #define NULL 0
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
@@ -177,6 +183,11 @@ char *strncat(char *dst, const char *src, unsigned long n);
 char *strchr(const char *s, int c);
 char *strrchr(const char *s, int c);
 char *strstr(const char *h, const char *n);
+char *strtok(char *s, const char *delim);
+char *strtok_r(char *s, const char *delim, char **saveptr);
+int strcasecmp(const char *a, const char *b);
+int strncasecmp(const char *a, const char *b, unsigned long n);
+char *strndup(const char *s, unsigned long n);
 unsigned long strcspn(const char *s, const char *reject);
 unsigned long strspn(const char *s, const char *accept);
 char *strpbrk(const char *s, const char *accept);
@@ -254,6 +265,210 @@ int isinf(double x);
         "assert.h": """
 void __cpyast_assert_fail(const char *file, int line, const char *expr);
 #define assert(e) ((e) ? (void)0 : __cpyast_assert_fail(__FILE__, __LINE__, #e))
+""",
+        "sys/types.h": """
+#ifndef __CPYAST_POSIX_TYPES
+#define __CPYAST_POSIX_TYPES
+typedef long time_t;
+typedef long clock_t;
+typedef long ssize_t;
+typedef long off_t;
+typedef long suseconds_t;
+typedef int pid_t;
+typedef unsigned int uid_t;
+typedef unsigned int gid_t;
+typedef unsigned int mode_t;
+typedef unsigned int useconds_t;
+#endif
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
+typedef unsigned long size_t;
+#endif
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+""",
+        "time.h": """
+#ifndef __CPYAST_POSIX_TYPES
+#define __CPYAST_POSIX_TYPES
+typedef long time_t;
+typedef long clock_t;
+typedef long ssize_t;
+typedef long off_t;
+typedef long suseconds_t;
+typedef int pid_t;
+typedef unsigned int uid_t;
+typedef unsigned int gid_t;
+typedef unsigned int mode_t;
+typedef unsigned int useconds_t;
+#endif
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
+typedef unsigned long size_t;
+#endif
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
+struct tm {
+    int tm_sec; int tm_min; int tm_hour; int tm_mday; int tm_mon;
+    int tm_year; int tm_wday; int tm_yday; int tm_isdst;
+    long tm_gmtoff; const char *tm_zone;
+};
+#ifndef __CPYAST_TIMESPEC
+#define __CPYAST_TIMESPEC
+struct timespec { time_t tv_sec; long tv_nsec; };
+#endif
+#define CLOCKS_PER_SEC 1000000L
+#define CLOCK_REALTIME 0
+#define CLOCK_MONOTONIC 1
+time_t time(time_t *tloc);
+clock_t clock(void);
+double difftime(time_t a, time_t b);
+struct tm *localtime(const time_t *t);
+struct tm *gmtime(const time_t *t);
+struct tm *localtime_r(const time_t *t, struct tm *res);
+struct tm *gmtime_r(const time_t *t, struct tm *res);
+time_t mktime(struct tm *tm);
+char *asctime(const struct tm *tm);
+char *ctime(const time_t *t);
+size_t strftime(char *s, size_t max, const char *fmt, const struct tm *tm);
+int nanosleep(const struct timespec *req, struct timespec *rem);
+int clock_gettime(int clk, struct timespec *tp);
+""",
+        "sys/time.h": """
+#ifndef __CPYAST_POSIX_TYPES
+#define __CPYAST_POSIX_TYPES
+typedef long time_t;
+typedef long clock_t;
+typedef long ssize_t;
+typedef long off_t;
+typedef long suseconds_t;
+typedef int pid_t;
+typedef unsigned int uid_t;
+typedef unsigned int gid_t;
+typedef unsigned int mode_t;
+typedef unsigned int useconds_t;
+#endif
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
+typedef unsigned long size_t;
+#endif
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
+struct timeval { time_t tv_sec; suseconds_t tv_usec; };
+struct timezone { int tz_minuteswest; int tz_dsttime; };
+int gettimeofday(struct timeval *tv, void *tz);
+""",
+        "unistd.h": """
+#ifndef __CPYAST_POSIX_TYPES
+#define __CPYAST_POSIX_TYPES
+typedef long time_t;
+typedef long clock_t;
+typedef long ssize_t;
+typedef long off_t;
+typedef long suseconds_t;
+typedef int pid_t;
+typedef unsigned int uid_t;
+typedef unsigned int gid_t;
+typedef unsigned int mode_t;
+typedef unsigned int useconds_t;
+#endif
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
+typedef unsigned long size_t;
+#endif
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
+#define STDIN_FILENO 0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
+ssize_t write(int fd, const void *buf, size_t n);
+ssize_t read(int fd, void *buf, size_t n);
+int usleep(useconds_t us);
+unsigned int sleep(unsigned int s);
+pid_t getpid(void);
+pid_t getppid(void);
+uid_t getuid(void);
+uid_t geteuid(void);
+gid_t getgid(void);
+int isatty(int fd);
+int close(int fd);
+off_t lseek(int fd, off_t off, int whence);
+int unlink(const char *path);
+int access(const char *path, int mode);
+void _exit(int code);
+""",
+        "fcntl.h": """
+#ifndef __CPYAST_POSIX_TYPES
+#define __CPYAST_POSIX_TYPES
+typedef long time_t;
+typedef long clock_t;
+typedef long ssize_t;
+typedef long off_t;
+typedef long suseconds_t;
+typedef int pid_t;
+typedef unsigned int uid_t;
+typedef unsigned int gid_t;
+typedef unsigned int mode_t;
+typedef unsigned int useconds_t;
+#endif
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
+typedef unsigned long size_t;
+#endif
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_RDWR 2
+#define O_CREAT 0100
+#define O_EXCL 0200
+#define O_TRUNC 01000
+#define O_APPEND 02000
+#define O_NONBLOCK 04000
+int open(const char *path, int flags, ...);
+int creat(const char *path, mode_t mode);
+""",
+        "strings.h": """
+#ifndef __CPYAST_POSIX_TYPES
+#define __CPYAST_POSIX_TYPES
+typedef long time_t;
+typedef long clock_t;
+typedef long ssize_t;
+typedef long off_t;
+typedef long suseconds_t;
+typedef int pid_t;
+typedef unsigned int uid_t;
+typedef unsigned int gid_t;
+typedef unsigned int mode_t;
+typedef unsigned int useconds_t;
+#endif
+#ifndef __CPYAST_SIZE_T
+#define __CPYAST_SIZE_T
+typedef unsigned long size_t;
+#endif
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
+char *index(const char *s, int c);
+char *rindex(const char *s, int c);
+int strcasecmp(const char *a, const char *b);
+int strncasecmp(const char *a, const char *b, size_t n);
 """,
         "errno.h": """
 int *__cpyast_errno_loc(void);

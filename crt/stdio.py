@@ -542,6 +542,57 @@ class Stdio:
             sys.exit(141)
         del out[:]
 
+    # --- POSIX fd I/O (crt/libc.py): past the stdio buffers, as in C --------------------
+
+    def raw_write(self, fd, data):
+        """write(fd): bypasses the stdout buffer -- what is buffered goes out later, as in C."""
+        if fd == 1 or fd == 2:
+            if self._capture:
+                (self.out_captured if fd == 1 else self.err_captured).extend(data)
+                return len(data)
+            try:
+                return os.write((sys.stdout if fd == 1 else sys.stderr).fileno(), data)
+            except BrokenPipeError:
+                if fd == 1:
+                    del self._out[:]
+                    sys.exit(141)
+                return -1
+        return os.write(fd, data)
+
+    def raw_read(self, fd, n):
+        """read(fd): stdin takes what the stdio buffer already holds first, then the stream."""
+        if fd != 0:
+            return os.read(fd, n)
+        out = bytearray()
+        pb = self._files[1].pushback
+        while pb and len(out) < n:
+            out.append(pb.pop())
+        if len(out) < n and self._in_pos < self._in_len:
+            take = min(n - len(out), self._in_len - self._in_pos)
+            out += self._in_buf[self._in_pos:self._in_pos + take]
+            self._in_pos += take
+        if out:
+            return bytes(out)
+        if self._out:
+            self.flush_out()
+        stream = self._stdin_stream
+        if stream is not None:
+            read1 = getattr(stream, "read1", None)
+            data = read1(n) if read1 is not None else stream.read(n)
+            return bytes(data or b"")
+        if self._capture:
+            return b""
+        return os.read(0, n)
+
+    def raw_open(self, path, flags, mode):
+        return os.open(path, flags, mode)
+
+    def raw_close(self, fd):
+        if fd <= 2:
+            return 0
+        os.close(fd)
+        return 0
+
     def write_stdout(self, data):
         out = self._out
         out.extend(data)

@@ -20,11 +20,13 @@ import sys
 
 try:
     from crt.stdio import FileObj, Stdio, format_c, format_parsed, parse_fmt
+    from crt.libc import Libc
 except ImportError:
     _crt_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if _crt_root not in sys.path:
         sys.path.insert(0, _crt_root)
     from crt.stdio import FileObj, Stdio, format_c, format_parsed, parse_fmt
+    from crt.libc import Libc
 from functools import cmp_to_key
 
 ABI_TRIPLET = "any-cpython-any-f64"
@@ -155,6 +157,18 @@ class RT:
             line_buffered=line_buffered,
             capture=capture,
             stdin_bytes=stdin,
+        )
+        # libc beyond stdio (time.h, unistd.h, scanf, strtok, ...): crt/libc.py, shared
+        self._libc = Libc(
+            self._stdio,
+            self._walk,
+            self._read_bytes_checked,
+            self._copy_bytes_to,
+            lambda n: self._alloc_raw(int(n), 5, 0),
+            self.malloc,
+            self._exit_noflush,
+            mlong=self.mlong,
+            set_errno=self._set_errno,
         )
         # Flat heap (--no-asan): pure bytearray + shared 42-view registry (little-endian)
         self.HEAP: bytearray | None = None
@@ -1897,6 +1911,12 @@ class RT:
     def clabs(self, v: int) -> int:
         return self.cabs(v)
 
+    def _exit_noflush(self, code: int) -> None:
+        """_exit(): what stdio holds is lost, as in C."""
+        del self._stdio._out[:]
+        self.exited = int(code)
+        raise SystemExit(int(code))
+
     def cexit(self, code: int) -> None:
         self.exited = int(code)
         self._stdio.flush_out()
@@ -2338,3 +2358,26 @@ def install(rt: RT | None = None) -> RT:
     obj = rt or RT()
     sys.modules["cpyast_rt"] = obj
     return obj
+
+
+# libc pass-throughs (crt/libc.py): RT.lc_<name>(*args) -> self._libc.<name>(*args)
+LIBC_NAMES = (
+    "scanf", "fscanf", "gets",
+    "time", "clock", "difftime", "localtime", "gmtime", "localtime_r", "gmtime_r", "mktime",
+    "asctime", "ctime", "strftime", "gettimeofday", "clock_gettime",
+    "write", "read", "usleep", "sleep", "nanosleep", "getpid", "getppid", "getuid", "geteuid",
+    "getgid", "isatty", "open", "creat", "close", "lseek", "unlink", "access", "_exit", "system",
+    "strtok", "strtok_r", "strcasecmp", "strncasecmp", "strndup",
+)
+
+
+def _lc_method(name: str):
+    def m(self, *args):
+        return getattr(self._libc, name)(*args)
+    m.__name__ = "lc_" + name
+    return m
+
+
+for _n in LIBC_NAMES:
+    setattr(RT, "lc_" + _n, _lc_method(_n))
+del _n
