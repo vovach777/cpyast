@@ -9,6 +9,7 @@ Covers:
 5. SIGPIPE (| head -1 -> exit 141, clean stderr) on both standalone -o and --run
 6. --line-buffered over pipe
 7. exit() and runtime-error stdout flushing + literal puts/fputs/putc/getc
+8. pipe block size = st_blksize like glibc (output streams before exit), setvbuf modes
 """
 
 import os
@@ -219,6 +220,42 @@ int main(void) {
     print("PASS test_exit_and_putc_getc")
 
 
+def test_blksize_and_setvbuf(tmp):
+    """Pipe: stdout goes out in st_blksize blocks (4 KiB, like glibc) while the
+    program is still running; setvbuf(_IONBF/_IOLBF) streams at once."""
+    code = r"""
+#include <stdio.h>
+int main(int argc, char **argv) {
+    int m = argv[1][0] - '0';
+    if (m == 1) setvbuf(stdout, NULL, _IONBF, 0);
+    if (m == 2) setvbuf(stdout, NULL, _IOLBF, 0);
+    if (m == 3) setlinebuf(stdout);
+    if (m == 0) for (int i = 0; i < 1200; i++) printf("%04d", i % 10000);
+    else printf("tick\n");
+    for (;;) ;
+    return 0;
+}
+"""
+    _, py = _compile(tmp, "blksize_test", code, ["-O2"])
+    for mode, want in (("0", 4096), ("1", 5), ("2", 5), ("3", 5)):
+        p = subprocess.Popen([sys.executable, py, mode], stdout=subprocess.PIPE, env=ENV_O)
+        try:
+            got = b""
+            while len(got) < want:
+                chunk = _read_some(p.stdout.fileno(), timeout=5.0)
+                if not chunk:
+                    break
+                got += chunk
+            if mode == "0":
+                assert len(got) >= 4096 and got.startswith(b"00000001"), f"mode 0: {len(got)} B before exit"
+            else:
+                assert got == b"tick\n", f"mode {mode}: {got!r}"
+        finally:
+            p.kill()
+            p.wait()
+    print("PASS test_blksize_and_setvbuf")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="cpyast_stdio_") as tmp:
         test_printf_fmt_vs_gcc(tmp)
@@ -228,7 +265,8 @@ def main():
         test_sigpipe(tmp)
         test_line_buffered(tmp)
         test_exit_and_putc_getc(tmp)
-    print("ALL 7/7 STDIO TESTS OK")
+        test_blksize_and_setvbuf(tmp)
+    print("ALL 8/8 STDIO TESTS OK")
 
 
 if __name__ == "__main__":

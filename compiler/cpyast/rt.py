@@ -1573,6 +1573,15 @@ class RT:
     def fflush(self, f: object) -> int:
         return self._stdio.fflush(f)
 
+    def setvbuf(self, f: object, buf: int, mode: int, size: int) -> int:
+        return self._stdio.setvbuf(f, buf, mode, size)
+
+    def setbuf(self, f: object, buf: int) -> None:
+        self._stdio.setbuf(f, buf)
+
+    def setlinebuf(self, f: object) -> None:
+        self._stdio.setlinebuf(f)
+
     def fgetc(self, f: object) -> int:
         return self._stdio.fgetc(f)
 

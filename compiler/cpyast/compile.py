@@ -276,6 +276,9 @@ BUILTIN_FUNCS = {
     "feof": "feof",
     "ferror": "ferror",
     "clearerr": "clearerr",
+    "setvbuf": "setvbuf",
+    "setbuf": "setbuf",
+    "setlinebuf": "setlinebuf",
     "perror": "perror",
     "memchr": "memchr",
     "strrchr": "strrchr",
@@ -3225,6 +3228,12 @@ class Compiler:
             return self.rt(meth, [arg(0)[0]]), self.INT
         if meth == "clearerr":
             return self.rt("clearerr", [arg(0)[0]]), self.VOID
+        if meth == "setvbuf":
+            return self.rt("setvbuf", [arg(0)[0], arg(1)[0], narg(2, self.INT), narg(3, self.LONG)]), self.INT
+        if meth == "setbuf":
+            return self.rt("setbuf", [arg(0)[0], arg(1)[0]]), self.VOID
+        if meth == "setlinebuf":
+            return self.rt("setlinebuf", [arg(0)[0]]), self.VOID
         if meth == "perror":
             return self.rt("perror", [narg(0, CP)]), self.VOID
         if meth == "memchr":

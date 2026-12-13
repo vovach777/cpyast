@@ -78,7 +78,7 @@ PURE_RT_METHODS: frozenset[str] = frozenset({
     "add", "sub", "mul", "div", "mod", "neg", "bnot", "band", "bor", "bxor", "cdiv", "cmod",
     "shl", "shr", "f32", "f64", "fadd", "fsub", "fmul", "fdiv", "fcmp",
     "psub", "pcmp", "free", "bf_rd", "bf_wr",
-    "fgetc", "fputc", "getchar", "putchar", "fflush", "fseek", "ftell", "rewind",
+    "fgetc", "fputc", "getchar", "putchar", "fflush", "setvbuf", "setbuf", "setlinebuf", "fseek", "ftell", "rewind",
     "feof", "ferror", "clearerr", "fclose", "exit", "cexit", "ungetc", "set_line_buffered",
     "printf", "fprintf", "sprintf", "snprintf", "printf_p", "fprintf_p", "sprintf_p", "snprintf_p",
     "puts", "puts_lit", "fputs", "fputs_lit", "write_stdout_lit", "write_lit", "fread", "fwrite", "fgets",

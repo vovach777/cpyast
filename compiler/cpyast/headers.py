@@ -103,6 +103,9 @@ int ungetc(int c, FILE *stream);
 FILE *fopen(const char *path, const char *mode);
 int fclose(FILE *stream);
 int fflush(FILE *stream);
+int setvbuf(FILE *stream, char *buf, int mode, unsigned long size);
+void setbuf(FILE *stream, char *buf);
+void setlinebuf(FILE *stream);
 int fseek(FILE *stream, long offset, int whence);
 long ftell(FILE *stream);
 void rewind(FILE *stream);
@@ -113,6 +116,10 @@ void perror(const char *s);
 unsigned long fread(void *ptr, unsigned long size, unsigned long nmemb, FILE *stream);
 unsigned long fwrite(const void *ptr, unsigned long size, unsigned long nmemb, FILE *stream);
 #define EOF (-1)
+#define _IOFBF 0
+#define _IOLBF 1
+#define _IONBF 2
+#define BUFSIZ 8192
 #define NULL 0
 #define SEEK_SET 0
 #define SEEK_CUR 1

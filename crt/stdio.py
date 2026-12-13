@@ -16,7 +16,9 @@ import os
 import struct
 import sys
 
-BUF_SIZE = 65536
+BUF_SIZE = 65536  # чтение stdin кусками и буфер в режиме capture
+BUFSIZ = 8192     # glibc: размер буфера, если st_blksize не узнать
+_IOFBF, _IOLBF, _IONBF = 0, 1, 2  # режимы setvbuf, значения glibc
 _FMT_CACHE_MAX = 512
 _FMT_CACHE = {}
 
@@ -30,6 +32,15 @@ def _default_on_error(msg):
 
 def _default_set_errno(code):
     return None
+
+
+def _detect_block_size():
+    """Размер блока stdout как у glibc: st_blksize потока (пайп, файл -- 4096)."""
+    try:
+        bs = os.fstat(sys.stdout.fileno()).st_blksize
+    except Exception:
+        bs = 0
+    return bs if bs and bs > 0 else BUFSIZ
 
 
 def _detect_line_buffered():
@@ -427,6 +438,7 @@ class Stdio:
         self.mlong = 32 if mlong == 32 else 64
         self._capture = bool(capture)
         self._lb = _detect_line_buffered() if line_buffered is None else bool(line_buffered)
+        self._bs = BUF_SIZE if self._capture else _detect_block_size()
         self._out = bytearray()
         self.out_captured = bytearray()
         self.err_captured = bytearray()
@@ -462,12 +474,43 @@ class Stdio:
             self._lb = bool(line_buffered)
         elif not self._capture:
             self._lb = _detect_line_buffered()
+        self._bs = BUF_SIZE if self._capture else _detect_block_size()
         self._files = {
             1: FileObj("in"),
             2: FileObj("out"),
             3: FileObj("err"),
         }
         self._next_fid = 4
+
+    def setvbuf(self, f, buf, mode, size):
+        """setvbuf: _IOFBF -- блоками size (с buf == NULL -- st_blksize, как glibc), _IOLBF -- построчно,
+        _IONBF -- без буфера. Действует на stdout; stderr у нас всегда без
+        буфера, у файлов fopen -- буфер Python. Можно звать и после вывода:
+        накопленное сначала сбрасывается."""
+        mode = int(mode)
+        if mode not in (_IOFBF, _IOLBF, _IONBF):
+            return -1
+        fo = self._fobj(f)
+        if fo is None:
+            return -1
+        if f == 2 or fo.kind == "out":
+            self.flush_out()
+            if mode == _IONBF:
+                self._lb, self._bs = False, 1
+            else:
+                self._lb = mode == _IOLBF
+                size = int(size)
+                if buf and size > 0:  # как glibc: при buf == NULL size не учитывается
+                    self._bs = size
+                elif self._bs <= 1:
+                    self._bs = BUF_SIZE if self._capture else _detect_block_size()
+        return 0
+
+    def setbuf(self, f, buf):
+        return self.setvbuf(f, buf, _IOFBF if buf else _IONBF, BUFSIZ if buf else 0)
+
+    def setlinebuf(self, f):
+        return self.setvbuf(f, 0, _IOLBF, 0)
 
     def _fobj(self, f):
         if isinstance(f, int):
@@ -502,7 +545,7 @@ class Stdio:
     def write_stdout(self, data):
         out = self._out
         out.extend(data)
-        if (self._lb and 10 in data) or len(out) >= BUF_SIZE:
+        if (self._lb and 10 in data) or len(out) >= self._bs:
             self.flush_out()
         return len(data)
 
@@ -542,7 +585,7 @@ class Stdio:
         b = int(c) & 255
         out = self._out
         out.append(b)
-        if (self._lb and b == 10) or len(out) >= BUF_SIZE:
+        if (self._lb and b == 10) or len(out) >= self._bs:
             self.flush_out()
         return b
 
@@ -551,7 +594,7 @@ class Stdio:
         if f == 2:
             out = self._out
             out.append(b)
-            if (self._lb and b == 10) or len(out) >= BUF_SIZE:
+            if (self._lb and b == 10) or len(out) >= self._bs:
                 self.flush_out()
             return b
         self.write_stream(f, bytes([b]))
