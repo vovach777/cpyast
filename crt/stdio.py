@@ -690,6 +690,8 @@ class Stdio:
         return c & 255
 
     def fgets(self, s, size, f):
+        """fgets: строка целиком срезами буфера (bytes.find / readline на C),
+        а не побайтно через fgetc. Байты и флаг EOF -- как у побайтного."""
         size = int(size)
         if size <= 0:
             return 0
@@ -697,14 +699,52 @@ class Stdio:
         if fo is None:
             self._on_error("fgets of bad FILE")
             return 0
+        lim = size - 1
         out = bytearray()
-        while len(out) + 1 < size:
-            c = self.fgetc(f)
-            if c < 0:
-                break
+        done = False
+        pb = fo.pushback
+        while pb and len(out) < lim:          # сначала возвращённое ungetc
+            c = pb.pop()
             out.append(c)
             if c == 10:
+                done = True
                 break
+        if not done and len(out) < lim:
+            if fo.kind == "in":
+                while True:
+                    pos, ln = self._in_pos, self._in_len
+                    if pos >= ln:
+                        if not self._refill_stdin():
+                            fo.eof = True
+                            break
+                        continue
+                    end = pos + (lim - len(out))
+                    if end > ln:
+                        end = ln
+                    buf = self._in_buf
+                    i = buf.find(b"\n", pos, end)
+                    if i >= 0:
+                        out += buf[pos:i + 1]
+                        self._in_pos = i + 1
+                        break
+                    out += buf[pos:end]
+                    self._in_pos = end
+                    if len(out) >= lim:
+                        break
+            elif fo.kind == "file" and fo.fh is not None:
+                want = lim - len(out)
+                line = fo.fh.readline(want)
+                if len(line) < want and not line.endswith(b"\n"):
+                    fo.eof = True
+                out += line
+            else:
+                while len(out) < lim:
+                    c = self.fgetc(f)
+                    if c < 0:
+                        break
+                    out.append(c)
+                    if c == 10:
+                        break
         if not out:
             return 0
         out.append(0)
