@@ -383,12 +383,15 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None, opt_size: 
                 if calls == 1 and sz <= 120 and not cold:
                     all_site_inline.add(fname)
                     single_call_deleted.add(fname)
+                elif alloc_wrap and calls <= 64:
+                    all_site_inline.add(fname)
+                    alloc_wrappers.add(fname)
                 elif sz <= 1 and n_params <= 1 and not cold:
                     all_site_inline.add(fname)
             else:
                 if sz <= 1 and n_params <= 1 and not cold:
                     all_site_inline.add(fname)
-            if (fname in all_site_inline) and (sz <= 1 or (calls == 1 and sz <= 20)) and _fn_returns_value(fn):
+            if (fname in all_site_inline) and (sz <= 1 or alloc_wrap or (calls == 1 and sz <= 20)) and _fn_returns_value(fn):
                 expr_inlineable.add(fname)
             continue
 
@@ -454,7 +457,7 @@ def inline_pass(tree: ast.Module, static_fns: set[str] | None = None, opt_size: 
             loc_cap = 360
         if budget[1] + clocs > loc_cap:
             return False
-        if cname not in single_call_deleted and mod_stmts[0] + sz > mod_limit:
+        if cname not in single_call_deleted and cname not in alloc_wrappers and mod_stmts[0] + sz > mod_limit:
             return False
         return True
 
