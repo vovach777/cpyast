@@ -429,6 +429,8 @@ class Compiler:
         self.nonneg_expr: set[int] = set()
         self.uses_float = False
         self.f32_hoist: dict[tuple, str] = {}
+        self._str_pool: dict[bytes, str] = {}
+        self._str_names: set[str] = set()
         self._init_types()
         self._seed_builtins()
 
@@ -867,13 +869,28 @@ class Compiler:
             return self.const_eval(expr)
         return self.const_eval(d)
 
+    def _intern_str(self, blob: bytes) -> ast.Name:
+        if not blob.endswith(b"\x00"):
+            blob = blob + b"\x00"
+        name = self._str_pool.get(blob)
+        if name is None:
+            idx = len(self._str_pool)
+            name = f"_S{idx}"
+            while name in self.used_py:
+                idx += 1
+                name = f"_S{idx}"
+            self.used_py.add(name)
+            self._str_pool[blob] = name
+            self._str_names.add(name)
+        return self.nm(name)
+
     def _init_string(self, addr: ast.expr, ty: Ty, init: c_ast.Constant) -> list[ast.stmt]:
         data = decode_string(init.value) + b"\x00"
         n = len(data)
         if ty.kind == "arr" and ty.length is not None:
             n = min(n, self.sizeof(ty))
         blob = data[:n]
-        src = self.rt("cstr", [self.const(blob)])
+        src = self._intern_str(blob)
         return [ast.Expr(value=self.rt("memcpy", [addr, src, self.const(n)]))]
 
     def _sub_addr(self, addr: ast.expr, elem: Ty, i: int, scalar_view: bool) -> tuple[ast.expr, bool]:
@@ -1475,7 +1492,7 @@ class Compiler:
         if isinstance(expr, ast.NamedExpr):
             return self._base_ge0(expr.value)
         if isinstance(expr, ast.Name):
-            return expr.id in self.ptr_ge0
+            return expr.id in self.ptr_ge0 or expr.id in self._str_names
         if (
             isinstance(expr, ast.Subscript)
             and isinstance(expr.value, ast.Tuple)
@@ -2200,7 +2217,7 @@ class Compiler:
         if node.type == "string":
             data = decode_string(node.value)
             blob = data + b"\x00"
-            expr = self.rt("cstr", [self.const(blob)])
+            expr = self._intern_str(blob)
             return expr, self.array(self.CHAR, len(blob))
         if node.type == "char":
             return self.const(decode_char(node.value)), self.INT
@@ -4355,7 +4372,7 @@ class Compiler:
                 self.err("aggregate initializer for a scalar", decl)
             if isinstance(decl.init, c_ast.Constant) and decl.init.type == "string" and ty.kind == "ptr":
                 data = decode_string(decl.init.value) + b"\x00"
-                value: ast.expr = self.rt("cstr", [self.const(data)])
+                value: ast.expr = self._intern_str(data)
             else:
                 e, t = self.gen_expr(decl.init)
                 value = self.convert(e, t, ty, False, decl)
@@ -4404,7 +4421,14 @@ class Compiler:
         for _fn in self.funcs_ast:
             if isinstance(_fn, ast.FunctionDef):
                 self._trim_dead_for_else(_fn)
-        rest = self.funcs_ast + self._preamble_ftab() + self.inits
+        str_stmts: list[ast.stmt] = [
+            ast.Assign(
+                targets=[self.nm(name, ast.Store())],
+                value=self.rt("cstr", [self.const(blob)]),
+            )
+            for blob, name in self._str_pool.items()
+        ]
+        rest = str_stmts + self.funcs_ast + self._preamble_ftab() + self.inits
         used_names: set[str] = set()
         for _st in rest:
             for _n in ast.walk(_st):

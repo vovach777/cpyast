@@ -1385,5 +1385,21 @@
   "standalone": false,
   "expect_out": "c/inline_global_write.out",
   "expect_rc": 0
+ },
+ {
+  "name": "lit_identity",
+  "src": "c/lit_identity.c",
+  "args": [],
+  "stdin": null,
+  "flags": [
+   "-fsanitize=address"
+  ],
+  "standalone": true,
+  "expect_err": "same=200000",
+  "expect_rc": 0,
+  "py_max": {
+   "_rt.cstr(": 3
+  },
+  "max_rss_mb": 48
  }
 ]

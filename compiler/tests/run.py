@@ -19,13 +19,29 @@ TIMEOUT = 120
 ENV_O = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}  # -o output is standalone by default
 
 
-def run(cmd, stdin_path, env=None):
+def run(cmd, stdin_path, env=None, measure_rss=False):
     inp = open(os.path.join(HERE, stdin_path), 'rb').read() if stdin_path else b''
+    if measure_rss and hasattr(os, 'wait4'):
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=HERE, env=env)
+        try:
+            if inp:
+                p.stdin.write(inp)
+            p.stdin.close()
+            out_b = p.stdout.read()
+            err_b = p.stderr.read()
+            p.stdout.close(); p.stderr.close()
+            _, st, ru = os.wait4(p.pid, 0)
+            rc = os.waitstatus_to_exitcode(st)
+            return rc, out_b, err_b.decode('utf-8', 'replace'), ru.ru_maxrss / 1024.0
+        except Exception:
+            p.kill()
+            raise
     try:
         r = subprocess.run(cmd, input=inp, capture_output=True, timeout=TIMEOUT, cwd=HERE, env=env)
-        return r.returncode, r.stdout, r.stderr.decode('utf-8', 'replace')
+        res = (r.returncode, r.stdout, r.stderr.decode('utf-8', 'replace'))
+        return (*res, None) if measure_rss else res
     except subprocess.TimeoutExpired:
-        return 'timeout', b'', 'timeout'
+        return ('timeout', b'', 'timeout', None) if measure_rss else ('timeout', b'', 'timeout')
 
 
 def check(c, rc, out, err):
@@ -93,7 +109,13 @@ for c in cases:
             if r.returncode != 0:
                 bad = 'compile -o failed: %r' % r.stderr.decode()[:120]
             else:
-                bad = check(c, *run([sys.executable, v[2], *c['args']], c['stdin'], ENV_O))
+                if 'max_rss_mb' in c:
+                    rc, out_b, err_s, rss_mb = run([sys.executable, v[2], *c['args']], c['stdin'], ENV_O, measure_rss=True)
+                    bad = check(c, rc, out_b, err_s)
+                    if bad is None and rss_mb is not None and rss_mb > c['max_rss_mb']:
+                        bad = 'peak RSS %.1f MB > limit %s MB' % (rss_mb, c['max_rss_mb'])
+                else:
+                    bad = check(c, *run([sys.executable, v[2], *c['args']], c['stdin'], ENV_O))
         else:
             bad = check(c, *run(v[1], c['stdin']))
         name = c['name'] + ('' if v[0] == 'run' else ' [-o]')
