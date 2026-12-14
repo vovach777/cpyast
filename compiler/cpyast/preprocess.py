@@ -372,6 +372,9 @@ def _one_line(st: State, line: str, filename: str, lineno: int, search_dir: str)
     if head == "line":
         return
     if head == "pragma":
+        s = rest.strip()
+        if s.startswith("pack") and (len(s) == 4 or s[4] in " 	("):
+            st.emit_line(f"#pragma {s}", filename, lineno)
         return
     if head == "warning":
         return

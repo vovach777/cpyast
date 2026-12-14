@@ -214,6 +214,7 @@ class RT:
         self._hpos = 16
         self._tlsf = None
         self._views_enabled: bool = sys.byteorder == "little"
+        self._views_active: bool = False
         self._view_base: memoryview | None = None
         self._view_slices: list[memoryview] = []
         self._view_casts: list[memoryview] = []
@@ -267,7 +268,7 @@ class RT:
             self._view_base = None
 
     def _build_views(self) -> None:
-        if not self._views_enabled or self.HEAP is None:
+        if not self._views_enabled or not self._views_active or self.HEAP is None:
             return
         base = memoryview(self.HEAP)
         self._view_base = base
@@ -357,7 +358,7 @@ class RT:
             self._init_heap()
         if need <= self._hcap:
             return
-        new_cap = max(need, self._hcap + (self._hcap >> 1))
+        new_cap = (max(need, self._hcap + (self._hcap >> 1)) + 7) & ~7
         d = new_cap - self._hcap
         self._release_views()
         self.HEAP.extend(bytes(d))
@@ -370,6 +371,9 @@ class RT:
         if not self._views_enabled:
             return None
         self._init_heap()
+        if not self._views_active:
+            self._views_active = True
+            self._build_views()
         v = self.views
         return (v["b"], v["B"], v["h"], v["H"], v["i"], v["I"], v["q"], v["Q"], v["f"], v["d"])
 
