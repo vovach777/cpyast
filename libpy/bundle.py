@@ -64,13 +64,21 @@ def shake_module(
             if isinstance(stmt, ast.ClassDef) and stmt.name in class_methods:
                 wanted = set(class_methods[stmt.name]) | {"__init__"}
                 meth_map: dict[str, ast.FunctionDef] = {}
+                alias: dict[str, str] = {}      # class-level "strtof = strtod"
                 for item in stmt.body:
                     if isinstance(item, ast.FunctionDef):
                         meth_map[item.name] = item
-                # Transitive closure over self.<method>
+                    elif (isinstance(item, ast.Assign) and len(item.targets) == 1
+                          and isinstance(item.targets[0], ast.Name) and isinstance(item.value, ast.Name)):
+                        alias[item.targets[0].id] = item.value.id
+                # Transitive closure over self.<method> and aliases
                 queue = list(wanted)
                 while queue:
                     mname = queue.pop()
+                    src = alias.get(mname)
+                    if src is not None and src not in wanted:
+                        wanted.add(src)
+                        queue.append(src)
                     fn = meth_map.get(mname)
                     if fn is None:
                         continue
@@ -87,6 +95,10 @@ def shake_module(
                             new_cls_body.append(item)
                     elif strip_docstrings and isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and isinstance(item.value.value, str):
                         continue
+                    elif (isinstance(item, ast.Assign) and len(item.targets) == 1
+                          and isinstance(item.targets[0], ast.Name) and item.targets[0].id in alias):
+                        if item.targets[0].id in wanted:      # alias of an unused method goes too
+                            new_cls_body.append(item)
                     else:
                         new_cls_body.append(item)
                 stmt.body = new_cls_body or [ast.Pass()]

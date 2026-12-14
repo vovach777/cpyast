@@ -19,9 +19,9 @@ import re
 import sys
 
 if "libpy" not in sys.modules and "__file__" in globals():
-    _crt_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    if _crt_root not in sys.path:
-        sys.path.insert(0, _crt_root)
+    _libpy_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _libpy_root not in sys.path:
+        sys.path.insert(0, _libpy_root)
 try:
     from libpy.stdio import FileObj, Stdio, format_c, format_parsed, parse_fmt
 except ImportError:
@@ -2260,7 +2260,7 @@ def install(rt: RT | None = None) -> RT:
     return obj
 
 
-# libc pass-throughs (crt/libc.py): RT.lc_<name>(*args) -> self._libc.<name>(*args)
+# libc pass-throughs (libpy/libc.py): RT.lc_<name>(*args) -> self._libc.<name>(*args)
 LIBC_NAMES = (
     "scanf", "fscanf", "gets",
     "time", "clock", "difftime", "localtime", "gmtime", "localtime_r", "gmtime_r", "mktime",

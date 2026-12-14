@@ -24,13 +24,13 @@ from pycparser import c_ast, c_parser
 from cpyast.preprocess import PP, PreprocessError, preprocess
 
 try:
-    from crt.stdio import parse_fmt as _parse_fmt
+    from libpy.stdio import parse_fmt as _parse_fmt
 except ImportError:
     import os as _os_c
-    _crt_root = _os_c.path.dirname(_os_c.path.dirname(_os_c.path.dirname(_os_c.path.abspath(__file__))))
-    if _crt_root not in sys.path:
-        sys.path.insert(0, _crt_root)
-    from crt.stdio import parse_fmt as _parse_fmt
+    _libpy_root = _os_c.path.dirname(_os_c.path.dirname(_os_c.path.dirname(_os_c.path.abspath(__file__))))
+    if _libpy_root not in sys.path:
+        sys.path.insert(0, _libpy_root)
+    from libpy.stdio import parse_fmt as _parse_fmt
 
 # ---------------------------------------------------------------------------
 # Types
@@ -180,7 +180,7 @@ class Compiled:
     static_functions: set[str] = field(default_factory=set)
 
 
-# libc pass-throughs to crt/libc.py: name -> (argument kinds, return kind);
+# libc pass-throughs to libpy/libc.py: name -> (argument kinds, return kind);
 # i int, u unsigned, l long, z size_t, p void *, s char *, d double, v void, * rest as is
 LIBC_SIG = {
     "scanf": ("s*", "i"), "fscanf": ("ps*", "i"), "gets": ("s", "s"),
@@ -6151,16 +6151,6 @@ def _mangle_tu_statics(tree: c_ast.FileAST, prefix: str) -> None:
 _COMPACT_RT_CACHE: str | None = None
 _COMPACT_STDIO_CACHE: str | None = None
 _STDIO_PUBLIC = {"FileObj", "Stdio", "BUF_SIZE", "parse_fmt", "format_parsed", "format_c"}
-
-
-def _crt_stdio_path():
-    from pathlib import Path
-    return Path(__file__).resolve().parents[2] / "crt" / "stdio.py"
-
-
-def _crt_libc_path():
-    from pathlib import Path
-    return Path(__file__).resolve().parents[2] / "crt" / "libc.py"
 
 
 _COMPACT_LIBC_CACHE = None

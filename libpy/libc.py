@@ -1,6 +1,6 @@
 """Memory-model-independent C library pieces beyond stdio, passed through to Python.
 
-Shared source for cpyast, otcc_py and pcc, like crt/stdio.py. A compiler gives an adapter:
+Shared source for cpyast, otcc_py and pcc, like libpy/stdio.py. A compiler gives an adapter:
   read_cstr(p) -> bytes         NUL-terminated string at p (without the NUL)
   read_bytes(p, n) -> bytes     n raw bytes at p
   write_bytes(p, data) -> None  raw bytes to p

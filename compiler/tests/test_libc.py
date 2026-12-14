@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""crt/libc.py through cpyast: C programs vs gcc byte for byte (stdout + exit code), several modes.
+"""libpy/libc.py through cpyast: C programs vs gcc byte for byte (stdout + exit code), several modes.
 
 Run: python3 compiler/tests/test_libc.py   (needs gcc). TZ=UTC for the time.h parts."""
 import os, subprocess, sys, tempfile

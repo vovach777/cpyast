@@ -542,7 +542,7 @@ class Stdio:
             sys.exit(141)
         del out[:]
 
-    # --- POSIX fd I/O (crt/libc.py): past the stdio buffers, as in C --------------------
+    # --- POSIX fd I/O (libpy/libc.py): past the stdio buffers, as in C --------------------
 
     def raw_write(self, fd, data):
         """write(fd): bypasses the stdout buffer -- what is buffered goes out later, as in C."""

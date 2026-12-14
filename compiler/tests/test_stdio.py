@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stdio behavioral test suite for cpyast + crt/stdio.py.
+"""Stdio behavioral test suite for cpyast + libpy/stdio.py.
 
 Covers:
 1. printf_fmt.c byte-for-byte vs gcc across -O0, -Os, -O2, --compact, --use-rt, -fsanitize=address
