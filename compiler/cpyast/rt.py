@@ -18,15 +18,26 @@ import os
 import re
 import sys
 
-try:
-    from crt.stdio import FileObj, Stdio, format_c, format_parsed, parse_fmt
-    from crt.libc import Libc
-except ImportError:
+if "libpy" not in sys.modules and "__file__" in globals():
     _crt_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if _crt_root not in sys.path:
         sys.path.insert(0, _crt_root)
-    from crt.stdio import FileObj, Stdio, format_c, format_parsed, parse_fmt
-    from crt.libc import Libc
+try:
+    from libpy.stdio import FileObj, Stdio, format_c, format_parsed, parse_fmt
+except ImportError:
+    FileObj = Stdio = format_c = format_parsed = parse_fmt = None  # type: ignore[assignment]
+try:
+    from libpy.libc import Libc
+except ImportError:
+    Libc = None  # type: ignore[assignment]
+try:
+    from libpy.libm import Libm as _Libm
+except ImportError:
+    _Libm = None  # type: ignore[assignment]
+try:
+    from libpy.alloc import TLSFHeap as _TLSFHeap
+except ImportError:
+    _TLSFHeap = None  # type: ignore[assignment]
 from functools import cmp_to_key
 
 ABI_TRIPLET = "any-cpython-any-f64"
@@ -135,7 +146,8 @@ class RT:
 
     def set_line_buffered(self, on: bool = True) -> None:
         self._line_buffered = bool(on)
-        self._stdio.set_line_buffered(on)
+        if self._stdio is not None:
+            self._stdio.set_line_buffered(on)
 
     def reset(
         self,
@@ -157,35 +169,50 @@ class RT:
         self.asan = asan
         self.mlong = 32 if mlong == 32 else 64
         self._line_buffered: bool | None = line_buffered
-        self._stdio = Stdio(
-            self._walk,
-            self._read_bytes_checked,
-            self._copy_bytes_to,
-            on_error=self.fail,
-            set_errno=self._set_errno,
-            mlong=self.mlong,
-            line_buffered=line_buffered,
-            capture=capture,
-            stdin_bytes=stdin,
+        self._stdio = (
+            Stdio(
+                self._walk,
+                self._read_bytes_checked,
+                self._copy_bytes_to,
+                on_error=self.fail,
+                set_errno=self._set_errno,
+                mlong=self.mlong,
+                line_buffered=line_buffered,
+                capture=capture,
+                stdin_bytes=stdin,
+            )
+            if Stdio is not None
+            else None
         )
-        # libc beyond stdio (time.h, unistd.h, scanf, strtok, ...): crt/libc.py, shared
-        self._libc = Libc(
-            self._stdio,
-            self._walk,
-            self._read_bytes_checked,
-            self._copy_bytes_to,
-            lambda n: self._alloc_raw(int(n), 5, 0),
-            self.malloc,
-            self._exit_noflush,
-            mlong=self.mlong,
-            set_errno=self._set_errno,
+        self._libc = (
+            Libc(
+                self._stdio,
+                self._walk,
+                self._read_bytes_checked,
+                self._copy_bytes_to,
+                lambda n: self._alloc_raw(int(n), 5, 0),
+                self.malloc,
+                self._exit_noflush,
+                mlong=self.mlong,
+                set_errno=self._set_errno,
+            )
+            if Libc is not None and self._stdio is not None
+            else None
         )
-        # Flat heap (--no-asan): pure bytearray + shared 42-view registry (little-endian)
+        self._libm = (
+            _Libm(
+                lambda p, v: self._wr_fmt(p, "d", v),
+                lambda p, v: self._wr_fmt(p, "i", v),
+                self._set_errno,
+            )
+            if _Libm is not None
+            else None
+        )
+        # Flat heap (--no-asan): pure bytearray + shared 42-view registry + LibPy TLSF
         self.HEAP: bytearray | None = None
         self._hcap = 0
         self._hpos = 16
-        self._free_bins: dict[int, list[int]] = {}
-        self._alloc_sz: dict[int, int] = {}
+        self._tlsf = None
         self._views_enabled: bool = sys.byteorder == "little"
         self._view_base: memoryview | None = None
         self._view_slices: list[memoryview] = []
@@ -312,7 +339,18 @@ class RT:
         self.HEAP = bytearray(_HEAP_INIT)
         self._hcap = _HEAP_INIT
         self._hpos = 16
+        if _TLSFHeap is not None:
+            self._tlsf = _TLSFHeap(self._get_heap_buf, self._reserve_heap, 16, True)
         self._build_views()
+
+    def _get_heap_buf(self) -> bytearray:
+        if self.HEAP is None:
+            self._init_heap()
+        return self.HEAP  # type: ignore[return-value]
+
+    def _reserve_heap(self, need: int) -> bool:
+        self._grow(need)
+        return True
 
     def _grow(self, need: int) -> None:
         if self.HEAP is None:
@@ -887,23 +925,31 @@ class RT:
             return (bid << _SHIFT) | _BIAS
         if self.HEAP is None:
             self._init_heap()
+        if self._tlsf is not None:
+            if kind == 1:
+                p = self._tlsf.malloc(size)
+                self._hpos = self._tlsf.brk
+                if p and size > 0:
+                    self.HEAP[p : p + size] = bytes(size)  # type: ignore[index]
+                return p
+            aligned = (size + 15) & ~15
+            if aligned == 0:
+                aligned = 16
+            p = self._tlsf.brk
+            need = p + aligned
+            if need > self._hcap:
+                self._grow(need)
+            self._tlsf.set_brk(need)
+            self._hpos = self._tlsf.brk
+            return p
         aligned = (size + 15) & ~15
         if aligned == 0:
             aligned = 16
-        if kind == 1:
-            fb = self._free_bins.get(aligned)
-            if fb:
-                p = fb.pop()
-                self.HEAP[p : p + aligned] = bytes(aligned)
-                self._alloc_sz[p] = size
-                return p
         p = self._hpos
         need = p + aligned
         if need > self._hcap:
             self._grow(need)
         self._hpos = need
-        if kind == 1:
-            self._alloc_sz[p] = size
         return p
 
     def _pair(self, p: object) -> tuple[bytearray, int, int, bool]:
@@ -1028,15 +1074,13 @@ class RT:
                 nraw[nbo : nbo + m] = blk[:m]
             self.free(p, line)
             return nb
-        old_n = self._alloc_sz.get(p)
-        if old_n is None:
-            self.fail("invalid realloc")
-        nb = self.malloc(n, line)
-        m = min(old_n, n)
-        if m:
-            self.HEAP[nb : nb + m] = self.HEAP[p : p + m]  # type: ignore[index]
-        self.free(p, line)
-        return nb
+        if self._tlsf is not None:
+            if self._tlsf._live is not None and p not in self._tlsf._live:
+                self.fail("invalid realloc")
+            q = self._tlsf.realloc(p, n)
+            self._hpos = self._tlsf.brk
+            return q
+        self.fail("invalid realloc")
 
     def free(self, p: object, line: int = 0) -> int:
         self._note_line(line)
@@ -1045,12 +1089,9 @@ class RT:
         if not isinstance(p, int):
             self.fail("free of non-pointer")
         if not self.asan:
-            old_n = self._alloc_sz.pop(p, None)
-            if old_n is not None:
-                aligned = (old_n + 15) & ~15
-                if aligned == 0:
-                    aligned = 16
-                self._free_bins.setdefault(aligned, []).append(p)
+            if self._tlsf is not None:
+                self._tlsf.free(p)
+                self._hpos = self._tlsf.brk
             return 0
         bid = p >> _SHIFT
         off = (p & _OMASK) - _BIAS
@@ -1320,193 +1361,38 @@ class RT:
     def select_f32(self, backend: str = 'auto'):
         return select_f32(backend)
 
-    def m_sqrt(self, x: object) -> float:
-        return self._libm1(math.sqrt, x, "sqrt")
-
-    def m_sin(self, x: object) -> float:
-        return self._libm1(math.sin, x, "sin")
-
-    def m_cos(self, x: object) -> float:
-        return self._libm1(math.cos, x, "cos")
-
-    def m_tan(self, x: object) -> float:
-        return self._libm1(math.tan, x, "tan")
-
-    def m_atan(self, x: object) -> float:
-        return self._libm1(math.atan, x, "atan")
-
-    def m_atan2(self, y: object, x: object) -> float:
-        return self._libm2(math.atan2, y, x, "atan2")
-
-    def m_exp(self, x: object) -> float:
-        return self._libm1(math.exp, x, "exp")
-
-    def m_log(self, x: object) -> float:
-        return self._libm1(math.log, x, "log")
-
-    def m_pow(self, x: object, y: object) -> float:
-        return self._libm2(math.pow, x, y, "pow")
-
-    def m_floor(self, x: object) -> float:
-        xf = float(x)  # type: ignore[arg-type]
-        if xf != xf or math.isinf(xf):
-            return xf
-        return float(math.floor(xf))
-
-    def m_ceil(self, x: object) -> float:
-        xf = float(x)  # type: ignore[arg-type]
-        if xf != xf or math.isinf(xf):
-            return xf
-        return float(math.ceil(xf))
-
-    def m_fabs(self, x: object) -> float:
-        return math.fabs(float(x))  # type: ignore[arg-type]
-
-    def m_fmod(self, x: object, y: object) -> float:
-        return self._libm2(math.fmod, x, y, "fmod")
-
-    def m_asin(self, x: object) -> float:
-        return self._libm1(math.asin, x, "asin")
-
-    def m_acos(self, x: object) -> float:
-        return self._libm1(math.acos, x, "acos")
-
-    def m_sinh(self, x: object) -> float:
-        return self._libm1(math.sinh, x, "sinh")
-
-    def m_cosh(self, x: object) -> float:
-        return self._libm1(math.cosh, x, "cosh")
-
-    def m_tanh(self, x: object) -> float:
-        return self._libm1(math.tanh, x, "tanh")
-
-    def m_log10(self, x: object) -> float:
-        return self._libm1(math.log10, x, "log10")
-
-    def m_log2(self, x: object) -> float:
-        return self._libm1(math.log2, x, "log2")
-
-    def m_exp2(self, x: object) -> float:
-        fn = getattr(math, "exp2", None)
-        if fn is not None:
-            return self._libm1(fn, x, "exp2")
-        return self._libm2(math.pow, 2.0, x, "exp2")
-
-    def m_cbrt(self, x: object) -> float:
-        """libm cbrt. Python 3.11+ has math.cbrt; 3.10 calls the same symbol."""
-        xf = float(x)  # type: ignore[arg-type]
-        fn = getattr(math, "cbrt", None)
-        if fn is not None:
-            return fn(xf)
-        return _cbrt_libm(xf)
-
-    def m_hypot(self, x: object, y: object) -> float:
-        return self._libm2(math.hypot, x, y, "hypot")
-
-    def m_round(self, x: object) -> float:
-        """C round: half away from zero, not Python's banker's round."""
-        xf = float(x)  # type: ignore[arg-type]
-        if xf != xf or math.isinf(xf) or abs(xf) >= 2.0**52:
-            return xf
-        if xf >= 0.0:
-            return float(math.floor(xf + 0.5))
-        return float(math.ceil(xf - 0.5))
-
-    def m_trunc(self, x: object) -> float:
-        xf = float(x)  # type: ignore[arg-type]
-        if xf != xf or math.isinf(xf) or abs(xf) >= 2.0**52:
-            return xf
-        return float(math.trunc(xf))
-
-    def m_modf(self, x: object, ip: int) -> float:
-        xf = float(x)  # type: ignore[arg-type]
-        if xf != xf:
-            self._wr_fmt(ip, "d", xf)
-            return xf
-        if math.isinf(xf):
-            self._wr_fmt(ip, "d", xf)
-            return math.copysign(0.0, xf)
-        frac, integ = math.modf(xf)
-        self._wr_fmt(ip, "d", integ)
-        return frac
-
-    def m_frexp(self, x: object, exp: int) -> float:
-        xf = float(x)  # type: ignore[arg-type]
-        if xf != xf or math.isinf(xf) or xf == 0.0:
-            self._wr_fmt(exp, "i", 0)
-            return xf
-        mant, e = math.frexp(xf)
-        self._wr_fmt(exp, "i", int(e))
-        return mant
-
-    def m_ldexp(self, x: object, exp: object) -> float:
-        xf = float(x)  # type: ignore[arg-type]
-        try:
-            return math.ldexp(xf, int(exp))  # type: ignore[arg-type]
-        except OverflowError:
-            return math.copysign(math.inf, xf)
-        except ValueError:
-            return math.nan
-
-    def m_fmin(self, x: object, y: object) -> float:
-        return self._fminmax(x, y, False)
-
-    def m_fmax(self, x: object, y: object) -> float:
-        return self._fminmax(x, y, True)
-
-    def m_isnan(self, x: object) -> int:
-        return 1 if math.isnan(float(x)) else 0  # type: ignore[arg-type]
-
-    def m_isinf(self, x: object) -> int:
-        return 1 if math.isinf(float(x)) else 0  # type: ignore[arg-type]
-
-    def _libm1(self, fn: object, x: object, kind: str) -> float:
-        xf = float(x)  # type: ignore[arg-type]
-        try:
-            return fn(xf)  # type: ignore[operator]
-        except OverflowError:
-            if kind == "sinh":
-                return math.copysign(math.inf, xf)
-            return math.inf
-        except (ValueError, ZeroDivisionError):
-            if kind in ("log", "log10", "log2") and xf == 0.0:
-                return -math.inf
-            return math.nan
-
-    def _libm2(self, fn: object, a: object, b: object, kind: str) -> float:
-        af = float(a)  # type: ignore[arg-type]
-        bf = float(b)  # type: ignore[arg-type]
-        try:
-            return fn(af, bf)  # type: ignore[operator]
-        except OverflowError:
-            if kind == "pow" and af < 0.0 and self._odd_int(bf):
-                return -math.inf
-            return math.inf
-        except (ValueError, ZeroDivisionError):
-            if kind == "pow" and af == 0.0 and bf < 0.0 and bf == bf and not math.isinf(bf):
-                if math.copysign(1.0, af) < 0.0 and self._odd_int(bf):
-                    return -math.inf
-                return math.inf
-            return math.nan
-
-    def _odd_int(self, y: float) -> bool:
-        if y != y or math.isinf(y) or y != math.trunc(y):
-            return False
-        if abs(y) >= 2.0**53:
-            return False
-        return int(abs(y)) & 1 == 1
-
-    def _fminmax(self, x: object, y: object, want_max: bool) -> float:
-        a = float(x)  # type: ignore[arg-type]
-        b = float(y)  # type: ignore[arg-type]
-        if a != a:
-            return b
-        if b != b:
-            return a
-        if want_max:
-            return a if a > b else b
-        return a if a < b else b
-
+    def m_sqrt(self, x: object) -> float: return self._libm.sqrt(x)
+    def m_sin(self, x: object) -> float: return self._libm.sin(x)
+    def m_cos(self, x: object) -> float: return self._libm.cos(x)
+    def m_tan(self, x: object) -> float: return self._libm.tan(x)
+    def m_atan(self, x: object) -> float: return self._libm.atan(x)
+    def m_atan2(self, y: object, x: object) -> float: return self._libm.atan2(y, x)
+    def m_exp(self, x: object) -> float: return self._libm.exp(x)
+    def m_log(self, x: object) -> float: return self._libm.log(x)
+    def m_pow(self, x: object, y: object) -> float: return self._libm.pow(x, y)
+    def m_floor(self, x: object) -> float: return self._libm.floor(x)
+    def m_ceil(self, x: object) -> float: return self._libm.ceil(x)
+    def m_fabs(self, x: object) -> float: return self._libm.fabs(x)
+    def m_fmod(self, x: object, y: object) -> float: return self._libm.fmod(x, y)
+    def m_asin(self, x: object) -> float: return self._libm.asin(x)
+    def m_acos(self, x: object) -> float: return self._libm.acos(x)
+    def m_sinh(self, x: object) -> float: return self._libm.sinh(x)
+    def m_cosh(self, x: object) -> float: return self._libm.cosh(x)
+    def m_tanh(self, x: object) -> float: return self._libm.tanh(x)
+    def m_log10(self, x: object) -> float: return self._libm.log10(x)
+    def m_log2(self, x: object) -> float: return self._libm.log2(x)
+    def m_exp2(self, x: object) -> float: return self._libm.exp2(x)
+    def m_cbrt(self, x: object) -> float: return self._libm.cbrt(x)
+    def m_hypot(self, x: object, y: object) -> float: return self._libm.hypot(x, y)
+    def m_round(self, x: object) -> float: return self._libm.round(x)
+    def m_trunc(self, x: object) -> float: return self._libm.trunc(x)
+    def m_modf(self, x: object, ip: int) -> float: return self._libm.modf(x, ip)
+    def m_frexp(self, x: object, exp: int) -> float: return self._libm.frexp(x, exp)
+    def m_ldexp(self, x: object, exp: object) -> float: return self._libm.ldexp(x, exp)
+    def m_fmin(self, x: object, y: object) -> float: return self._libm.fmin(x, y)
+    def m_fmax(self, x: object, y: object) -> float: return self._libm.fmax(x, y)
+    def m_isnan(self, x: object) -> int: return self._libm.isnan(x)
+    def m_isinf(self, x: object) -> int: return self._libm.isinf(x)
 
     # --- stdio -------------------------------------------------------------
 
@@ -2235,7 +2121,8 @@ class RT:
         return p
 
     def close_files(self) -> None:
-        self._stdio.close_files()
+        if self._stdio is not None:
+            self._stdio.close_files()
 
     def run_main(self, fn: object, argv: list[str] | None = None, nparams: int = 0) -> int:
         """Entry for `python3 out.py`. Does not reset heap: module init already ran."""
