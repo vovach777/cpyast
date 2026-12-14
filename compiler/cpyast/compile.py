@@ -16,6 +16,7 @@ operation (C promotion, not NumPy's); double is a Python float.
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from dataclasses import dataclass, field
 
@@ -410,6 +411,8 @@ class Compiler:
         self.float_eval = "double" if float_eval == "double" else "float"
         self.typedefs: dict[str, Ty] = {}
         self.tags: dict[tuple[str, str], Ty] = {}
+        self._pack: int = 0
+        self._pack_stack: list[tuple[str | None, int]] = []
         self.anon_i = 0
         self.global_scope = Scope()
         self.scope = self.global_scope
@@ -583,6 +586,73 @@ class Compiler:
                 return self.array(p, ty.length, ty.dim)
         return ty
 
+    def _handle_pragma(self, node: c_ast.Pragma) -> None:
+        s = (node.string or "").strip()
+        if s == "__cpyast_pack_reset":
+            self._pack = 0
+            self._pack_stack.clear()
+            return
+        m = re.match(r"^pack\s*\((.*)\)$", s)
+        if not m:
+            return
+        inner = m.group(1).strip()
+        if not inner:
+            self._pack = 0
+            return
+        args = [a.strip() for a in inner.split(",") if a.strip()]
+        valid = {0, 1, 2, 4, 8, 16}
+        if len(args) == 1:
+            a0 = args[0]
+            if a0 == "push":
+                self._pack_stack.append((None, self._pack))
+            elif a0 == "pop":
+                if self._pack_stack:
+                    _, self._pack = self._pack_stack.pop()
+                else:
+                    self._pack = 0
+            elif a0.isdigit() and int(a0) in valid:
+                self._pack = int(a0)
+            return
+        act = args[0]
+        if act == "push":
+            if len(args) == 2:
+                if args[1].isdigit():
+                    n = int(args[1])
+                    if n in valid:
+                        self._pack_stack.append((None, self._pack))
+                        self._pack = n
+                else:
+                    self._pack_stack.append((args[1], self._pack))
+            elif len(args) >= 3 and args[2].isdigit():
+                n = int(args[2])
+                if n in valid:
+                    self._pack_stack.append((args[1], self._pack))
+                    self._pack = n
+        elif act == "pop":
+            if len(args) == 2:
+                if args[1].isdigit():
+                    n = int(args[1])
+                    if self._pack_stack:
+                        self._pack_stack.pop()
+                    if n in valid:
+                        self._pack = n
+                else:
+                    tag = args[1]
+                    for idx in range(len(self._pack_stack) - 1, -1, -1):
+                        if self._pack_stack[idx][0] == tag:
+                            self._pack = self._pack_stack[idx][1]
+                            del self._pack_stack[idx:]
+                            break
+            elif len(args) >= 3:
+                tag = args[1]
+                for idx in range(len(self._pack_stack) - 1, -1, -1):
+                    if self._pack_stack[idx][0] == tag:
+                        self._pack = self._pack_stack[idx][1]
+                        del self._pack_stack[idx:]
+                        break
+                if args[2].isdigit() and int(args[2]) in valid:
+                    self._pack = int(args[2])
+
     def _agg_type(self, kind: str, st: c_ast.Struct | c_ast.Union) -> Ty:
         name = getattr(st, "name", None)
         if not getattr(st, "decls", None):
@@ -597,8 +667,11 @@ class Compiler:
         tname = self._tag_name(kind, name)
         # Register incomplete first so `struct node { struct node *next; }` resolves.
         self.tags[(kind, tname)] = Ty(kind, name=tname, size=0, align=1)
-        raw: list[tuple[str | None, Ty, int | None]] = []
+        raw: list[tuple[str | None, Ty, int | None, int]] = []
         for d in st.decls:
+            if isinstance(d, c_ast.Pragma):
+                self._handle_pragma(d)
+                continue
             if not isinstance(d, c_ast.Decl):
                 self.err("unsupported aggregate member", d)
             bs_node = getattr(d, "bitsize", None)
@@ -618,9 +691,9 @@ class Compiler:
                 if not self._is_agg(self.resolve(fty)):
                     self.err("unnamed aggregate member is not supported", d)
                 self.anon_i += 1
-                raw.append((f"__anon{self.anon_i}", fty, None))
+                raw.append((f"__anon{self.anon_i}", fty, None, self._pack))
                 continue
-            raw.append((d.name, fty, bs))
+            raw.append((d.name, fty, bs, self._pack))
         size, align, fields = self._layout(kind, raw)
         done = Ty(kind, name=tname, fields=fields, size=size, align=align)
         self.tags[(kind, tname)] = done
@@ -1240,44 +1313,52 @@ class Compiler:
         self.anon_i += 1
         return f"__anon{self.anon_i}"
 
-    def _layout(self, kind: str, fields: list[tuple[str | None, Ty, int | None]]) -> tuple[int, int, tuple]:
+    def _layout(self, kind: str, fields: list[tuple[str | None, Ty, int | None, int]]) -> tuple[int, int, tuple]:
         align = 1
         out: list[tuple] = []
         if kind == "union":
             size = 0
-            for name, ty, bs in fields:
+            for name, ty, bs, fpack in fields:
                 ty = self.resolve(ty)
+                a = self.align_of(ty)
+                if fpack > 0:
+                    a = min(a, fpack)
                 if bs is not None:
                     if bs == 0:
                         continue
                     if name:
-                        align = max(align, self.align_of(ty))
+                        align = max(align, a)
                         size = max(size, self.sizeof(ty))
                         out.append((name, ty, 0, (0, bs)))
                     else:
                         size = max(size, (bs + 7) // 8)
                 else:
-                    align = max(align, self.align_of(ty))
+                    align = max(align, a)
                     size = max(size, self.sizeof(ty))
                     out.append((name, ty, 0, None))
             if align:
                 size = (size + align - 1) // align * align
             return size, align, tuple(out)
         bit_pos = 0
-        for name, ty, bs in fields:
+        for name, ty, bs, fpack in fields:
             ty = self.resolve(ty)
             a = self.align_of(ty)
+            if fpack > 0:
+                a = min(a, fpack)
             if bs is not None:
-                unit_bits = self.sizeof(ty) * 8
+                tsz = self.sizeof(ty)
+                unit_bits = tsz * 8
                 if bs == 0:
-                    if bit_pos % unit_bits != 0:
-                        bit_pos = (bit_pos + unit_bits - 1) // unit_bits * unit_bits
+                    ub = a * 8 if (fpack > 0 and fpack < tsz) else unit_bits
+                    if bit_pos % ub != 0:
+                        bit_pos = (bit_pos + ub - 1) // ub * ub
                     continue
                 if name:
                     align = max(align, a)
-                rem = bit_pos % unit_bits
-                if rem != 0 and rem + bs > unit_bits:
-                    bit_pos = (bit_pos + unit_bits - 1) // unit_bits * unit_bits
+                if fpack == 0 or fpack >= tsz:
+                    rem = bit_pos % unit_bits
+                    if rem != 0 and rem + bs > unit_bits:
+                        bit_pos = (bit_pos + unit_bits - 1) // unit_bits * unit_bits
                 byte_off = bit_pos // 8
                 bit_in_byte = bit_pos % 8
                 if name:
@@ -1842,6 +1923,13 @@ class Compiler:
                 # sizeof expr: only its type matters; the generated code is dropped
                 _e, ety = self.gen_expr(node.expr, decay=False)
                 return self.sizeof(ety)
+            if node.op == "_Alignof":
+                if isinstance(node.expr, (c_ast.Typename, c_ast.TypeDecl, c_ast.PtrDecl, c_ast.ArrayDecl, c_ast.IdentifierType)):
+                    return self.align_of(self.type_of(node.expr))
+                if isinstance(node.expr, c_ast.ID):
+                    return self.align_of(self.lookup(node.expr.name, node).ty)
+                _e, ety = self.gen_expr(node.expr, decay=False)
+                return self.align_of(ety)
             v = self.const_eval(node.expr)
             if node.op == "+":
                 return v
@@ -2362,6 +2450,15 @@ class Compiler:
         if op == "sizeof":
             n = self.sizeof_of(node.expr)
             return self.const(n), self.SIZE
+        if op == "_Alignof":
+            if isinstance(node.expr, (c_ast.Typename, c_ast.TypeDecl, c_ast.PtrDecl, c_ast.ArrayDecl, c_ast.IdentifierType)):
+                a = self.align_of(self.type_of(node.expr))
+            elif isinstance(node.expr, c_ast.ID):
+                a = self.align_of(self.lookup(node.expr.name, node).ty)
+            else:
+                _e, ety = self.gen_expr(node.expr, decay=False)
+                a = self.align_of(ety)
+            return self.const(a), self.SIZE
         if op == "&":
             off = self._null_member_off(node)
             if off is not None:
@@ -3539,6 +3636,12 @@ class Compiler:
         if isinstance(node, c_ast.Continue):
             return self.emit_jump("continue", node)
         if isinstance(node, c_ast.EmptyStatement):
+            return
+        if isinstance(node, c_ast.Pragma):
+            self._handle_pragma(node)
+            return []
+        if isinstance(node, c_ast.Pragma):
+            self._handle_pragma(node)
             return []
         if isinstance(node, c_ast.Case) or isinstance(node, c_ast.Default):
             self.err("case label outside switch", node)
@@ -4640,12 +4743,16 @@ class Compiler:
         # bodies: a typedef that lays out an aggregate by value sees the tags
         # defined above it, and calls and escapes see a complete symbol table.
         for ext in tree.ext or []:
-            if isinstance(ext, c_ast.Typedef):
+            if isinstance(ext, c_ast.Pragma):
+                self._handle_pragma(ext)
+            elif isinstance(ext, c_ast.Typedef):
                 self.typedefs[ext.name] = self.type_of(ext.type)
             elif isinstance(ext, c_ast.Decl):
                 self.register_global(ext)
             elif isinstance(ext, c_ast.FuncDef):
                 self.register_func(ext)
+        self._pack = 0
+        self._pack_stack.clear()
         for ext in tree.ext or []:
             if isinstance(ext, c_ast.FuncDef):
                 self.emit_func(ext)
@@ -4654,6 +4761,7 @@ class Compiler:
             elif isinstance(ext, (c_ast.Typedef,)):
                 continue
             elif isinstance(ext, c_ast.Pragma):
+                self._handle_pragma(ext)
                 continue
             elif not isinstance(ext, (c_ast.Decl, c_ast.FuncDef, c_ast.Typedef)):
                 # already registered; ignore empty
@@ -6266,6 +6374,8 @@ def compile_files(
             undefs=undefs,
         )
         _mangle_tu_statics(tree, f"__tu{tu_idx}_")
+        if tu_idx > 0:
+            combined_ext.append(c_ast.Pragma("__cpyast_pack_reset"))
         combined_ext.extend(tree.ext)
         pres.append(pre)
     merged = c_ast.FileAST(combined_ext)
