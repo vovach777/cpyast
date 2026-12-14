@@ -3636,9 +3636,6 @@ class Compiler:
         if isinstance(node, c_ast.Continue):
             return self.emit_jump("continue", node)
         if isinstance(node, c_ast.EmptyStatement):
-            return
-        if isinstance(node, c_ast.Pragma):
-            self._handle_pragma(node)
             return []
         if isinstance(node, c_ast.Pragma):
             self._handle_pragma(node)
