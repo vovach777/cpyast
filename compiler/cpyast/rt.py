@@ -730,7 +730,7 @@ class RT:
         return self.file, self.line, self.func
 
     def fail(self, msg: str) -> None:
-        if hasattr(self, "_stdio"):
+        if getattr(self, "_stdio", None) is not None:
             self._stdio.flush_out()
         file, line, func = self.locate()
         raise RTError(f"{file}:{line}: in {func}(): runtime error: {msg}")
@@ -2133,12 +2133,13 @@ class RT:
         import traceback
 
         self.exited = None
-        self._stdio.mlong = self.mlong
-        self._stdio.reset_streams(
-            stdin_stream=sys.stdin.buffer,
-            capture=False,
-            line_buffered=self._line_buffered,
-        )
+        if self._stdio is not None:
+            self._stdio.mlong = self.mlong
+            self._stdio.reset_streams(
+                stdin_stream=sys.stdin.buffer,
+                capture=False,
+                line_buffered=self._line_buffered,
+            )
         self._argv_strs = list(argv or ["prog"])
         try:
             if nparams >= 2:
@@ -2154,39 +2155,49 @@ class RT:
             rc = 130
         except RTError as e:
             rc = 1
-            self._stdio.write_stderr((e.message + "\n").encode())
+            self._err((e.message + "\n").encode())
         except ZeroDivisionError as e:
             rc = 1
             file, line, func = self.locate_tb(e.__traceback__)
-            self._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: division by zero\n".encode())
+            self._err(f"{file}:{line}: in {func}(): runtime error: division by zero\n".encode())
         except ValueError as e:
             rc = 1
             fault = self.mem_fault(e)
             if fault:
                 file, line, func = self.locate_tb(e.__traceback__)
-                self._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode())
+                self._err(f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode())
             elif "shift" in str(e):
                 file, line, func = self.locate_tb(e.__traceback__)
-                self._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: shift exponent out of range\n".encode())
+                self._err(f"{file}:{line}: in {func}(): runtime error: shift exponent out of range\n".encode())
             else:
-                self._stdio.write_stderr((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
+                self._err((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
         except (IndexError, AttributeError, TypeError, struct.error) as e:
             fault = self.mem_fault(e)
             rc = 1
             if fault:
                 file, line, func = self.locate_tb(e.__traceback__)
-                self._stdio.write_stderr(f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode())
+                self._err(f"{file}:{line}: in {func}(): runtime error: {fault}\n".encode())
             else:
-                self._stdio.write_stderr((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
+                self._err((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
         except Exception as e:
             rc = 1
-            self._stdio.write_stderr((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
+            self._err((f"internal: {type(e).__name__}: {e}\n" + traceback.format_exc()).encode())
         finally:
             self.close_files()
         leaks = self.leaks()
         if leaks:
-            self._stdio.write_stderr((leaks + "\n").encode())
+            self._err((leaks + "\n").encode())
         return rc
+
+
+
+    def _err(self, data: bytes) -> None:
+        """stderr also when the bundle dropped stdio (the program never uses it)."""
+        if self._stdio is not None:
+            self._stdio.write_stderr(data)
+        else:
+            sys.stderr.buffer.write(data)
+            sys.stderr.buffer.flush()
 
 
 
