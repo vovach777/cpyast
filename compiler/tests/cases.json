@@ -1411,5 +1411,15 @@
   "standalone": true,
   "expect_out": "c/printf_fmt.out",
   "expect_rc": 0
+ },
+ {
+  "name": "setjmp_fsm",
+  "src": "c/setjmp_fsm.c",
+  "args": [],
+  "stdin": null,
+  "flags": [],
+  "standalone": true,
+  "expect_out": "c/setjmp_fsm.out",
+  "expect_rc": 0
  }
 ]

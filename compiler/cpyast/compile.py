@@ -3686,7 +3686,8 @@ class Compiler:
     @staticmethod
     def _is_setjmp_call(node: c_ast.Node) -> bool:
         return (isinstance(node, c_ast.FuncCall) and isinstance(node.name, c_ast.ID)
-                and node.name.name in ("setjmp", "_setjmp", "__builtin_setjmp"))
+                and node.name.name in ("setjmp", "_setjmp", "__builtin_setjmp",
+                                       "sigsetjmp", "__sigsetjmp"))
 
     def _find_setjmp(self, node: c_ast.Node | None) -> c_ast.FuncCall | None:
         if node is None:
@@ -3698,6 +3699,19 @@ class Compiler:
             if hit is not None:
                 return hit
         return None
+
+    def _find_all_setjmp(self, node: c_ast.Node | None) -> list[c_ast.FuncCall]:
+        out: list[c_ast.FuncCall] = []
+        def walk(n: c_ast.Node | None) -> None:
+            if n is None:
+                return
+            if self._is_setjmp_call(n):
+                out.append(n)  # type: ignore[arg-type]
+                return
+            for _k, ch in n.children():
+                walk(ch)
+        walk(node)
+        return out
 
     def gen_if_setjmp(self, node: c_ast.If, sj: c_ast.FuncCall) -> list[ast.stmt]:
         """if (... setjmp(jb) ...) A else B:
@@ -5162,13 +5176,16 @@ class Compiler:
         loop_labels: dict[int, set[str]] = {}
         sw_labels: dict[int, set[str]] = {}
         duff = False
+        has_setjmp = False
         seq = 0
 
         def walk(node, loops, switches, ifs, sw_depth, depth):
-            nonlocal seq, duff
+            nonlocal seq, duff, has_setjmp
             if node is None:
                 return
             seq += 1
+            if self._is_setjmp_call(node):
+                has_setjmp = True
             if isinstance(node, c_ast.Label):
                 if node.name in labels:
                     self.err(f"duplicate label '{node.name}'", node)
@@ -5212,7 +5229,7 @@ class Compiler:
         self._label_ids = {name: i for i, name in enumerate(labels, start=1)}
         self._loop_label_names = loop_labels
         self._sw_label_names = sw_labels
-        needs_fsm = duff
+        needs_fsm = duff or has_setjmp
         for g in gotos:
             if g.name not in labels:
                 self.err(f"undefined label '{g.name}'", g)
@@ -5253,6 +5270,8 @@ class Compiler:
         self._fsm_brk: list[tuple[str, int, int | None]] = []
         self._fsm_sw: list[dict] = []
         self._fsm_capture_depth = 0
+        self._fsm_sj_map: str | None = None
+        self._fsm_sj_entries: list[tuple[int, str]] = []
 
     def _range_snap(self) -> tuple:
         return (
@@ -5380,10 +5399,108 @@ class Compiler:
                     orelse=orelse,
                 )
             ]
+        loop_body = orelse
+        if self._fsm_sj_entries:
+            assert self._fsm_sj_map is not None
+            e_nm = ast.Name(id="_sje", ctx=ast.Load())
+            ent_nm = ast.Name(id="_sj_ent", ctx=ast.Load())
+            val_expr = ast.BoolOp(
+                op=ast.Or(),
+                values=[ast.Attribute(value=e_nm, attr="val", ctx=ast.Load()), self.const(1)],
+            )
+            dispatch: list[ast.stmt] = []
+            for idx in range(len(self._fsm_sj_entries) - 1, -1, -1):
+                _bid, vv = self._fsm_sj_entries[idx]
+                dispatch = [
+                    ast.If(
+                        test=ast.Compare(
+                            left=ast.Subscript(value=ent_nm, slice=self.const(1), ctx=ast.Load()),
+                            ops=[ast.Eq()],
+                            comparators=[self.const(idx)],
+                        ),
+                        body=[ast.Assign(targets=[self.nm(vv, ast.Store())], value=val_expr)],
+                        orelse=dispatch,
+                    )
+                ]
+            handler = ast.ExceptHandler(
+                type=ast.Attribute(value=self.nm("_rt"), attr="LongJmp", ctx=ast.Load()),
+                name="_sje",
+                body=[
+                    ast.Assign(
+                        targets=[ast.Name(id="_sj_ent", ctx=ast.Store())],
+                        value=ast.Call(
+                            func=ast.Attribute(value=self.nm(self._fsm_sj_map), attr="get", ctx=ast.Load()),
+                            args=[ast.Attribute(value=e_nm, attr="buf", ctx=ast.Load())],
+                            keywords=[],
+                        ),
+                    ),
+                    ast.If(
+                        test=ast.Compare(left=ent_nm, ops=[ast.Is()], comparators=[self.const(None)]),
+                        body=[ast.Raise()],
+                        orelse=[],
+                    ),
+                    ast.Assign(
+                        targets=[self.nm(self._pc, ast.Store())],
+                        value=ast.Subscript(value=ent_nm, slice=self.const(0), ctx=ast.Load()),
+                    ),
+                    *dispatch,
+                    ast.Continue(),
+                ],
+            )
+            loop_body = [ast.Try(body=orelse, handlers=[handler], orelse=[], finalbody=[])]
         return self._fsm_prologue + [
             ast.Assign(targets=[self.nm(self._pc, ast.Store())], value=self.const(0)),
-            ast.While(test=self.const(True), body=orelse, orelse=[]),
+            ast.While(test=self.const(True), body=loop_body, orelse=[]),
         ]
+
+    def _fsm_hoist_setjmp(self, node: c_ast.Node | None) -> list[int]:
+        calls = self._find_all_setjmp(node)
+        if not calls:
+            return []
+        if self._fsm_sj_map is None:
+            self._fsm_sj_map = self.fresh("sj", "_")
+            self._fsm_prologue.append(
+                ast.Assign(
+                    targets=[self.nm(self._fsm_sj_map, ast.Store())],
+                    value=ast.Dict(keys=[], values=[]),
+                )
+            )
+        bound: list[int] = []
+        for sj in calls:
+            if id(sj) in self._sj_subst:
+                continue
+            if not sj.args or not sj.args.exprs:
+                self.err("setjmp needs a jmp_buf", sj)
+            self._fsm_ensure()
+            jb, _ = self.gen_expr(sj.args.exprs[0])
+            vv = self.fresh("sjv", "_")
+            self.used_py.add(vv)
+            resume_bid = self._fsm_new()
+            sj_idx = len(self._fsm_sj_entries)
+            self._fsm_sj_entries.append((resume_bid, vv))
+            self._fsm_blocks[self._fsm_cur].extend(
+                self.apply_line(
+                    sj,
+                    [
+                        ast.Assign(
+                            targets=[
+                                ast.Subscript(
+                                    value=self.nm(self._fsm_sj_map), slice=jb, ctx=ast.Store()
+                                )
+                            ],
+                            value=ast.Tuple(
+                                elts=[self.const(resume_bid), self.const(sj_idx)], ctx=ast.Load()
+                            ),
+                        ),
+                        ast.Assign(targets=[self.nm(vv, ast.Store())], value=self.const(0)),
+                    ],
+                )
+            )
+            self._fsm_jump_to(resume_bid)
+            self._fsm_open_at(resume_bid)
+            self._sj_subst[id(sj)] = vv
+            bound.append(id(sj))
+        return bound
 
     def _fsm_stmt(self, node: c_ast.Node) -> None:
         if isinstance(node, c_ast.Compound):
@@ -5420,7 +5537,12 @@ class Compiler:
             self._fsm_case(node, default=True)
             return
         if isinstance(node, c_ast.Return):
-            self._fsm_add(self.apply_line(node, self.gen_return(node)))
+            bound = self._fsm_hoist_setjmp(node.expr)
+            try:
+                self._fsm_add(self.apply_line(node, self.gen_return(node)))
+            finally:
+                for k in bound:
+                    self._sj_subst.pop(k, None)
             self._fsm_sealed[self._fsm_cur] = True
             self._fsm_open = False
             return
@@ -5443,7 +5565,12 @@ class Compiler:
             # the object (slot for &x, array, struct) is created at function entry
             self._fsm_prologue.extend(self._gen_stmt_core(node))
             return
-        self._fsm_add(self.apply_line(node, self._gen_stmt_core(node)))
+        bound = self._fsm_hoist_setjmp(node)
+        try:
+            self._fsm_add(self.apply_line(node, self._gen_stmt_core(node)))
+        finally:
+            for k in bound:
+                self._sj_subst.pop(k, None)
 
     def _fsm_label(self, node: c_ast.Label) -> None:
         if node.name in self._fsm_labels:
@@ -5466,13 +5593,21 @@ class Compiler:
         self._fsm_open = False
 
     def _fsm_if(self, node: c_ast.If) -> None:
-        # An if with no label, loop, or switch inside is ordinary Python. A goto
-        # in a branch is `pc = L; continue`, which returns to this dispatcher.
+        # An if with no label, loop, switch, or setjmp inside is ordinary Python.
+        bound = self._fsm_hoist_setjmp(node.cond)
         if not self._needs_blocks(node.iftrue) and not self._needs_blocks(node.iffalse):
-            self._fsm_inline_if(node)
+            try:
+                self._fsm_inline_if(node)
+            finally:
+                for k in bound:
+                    self._sj_subst.pop(k, None)
             return
         self._fsm_ensure()
-        ce, ct = self.gen_expr(node.cond)
+        try:
+            ce, ct = self.gen_expr(node.cond)
+        finally:
+            for k in bound:
+                self._sj_subst.pop(k, None)
         test = self.as_bool(ce, ct)
         then_b = self._fsm_new()
         else_b = self._fsm_new()
@@ -5496,7 +5631,8 @@ class Compiler:
     def _needs_blocks(self, node: c_ast.Node | None) -> bool:
         if node is None:
             return False
-        if isinstance(node, (c_ast.Label, c_ast.While, c_ast.DoWhile, c_ast.For, c_ast.Switch, c_ast.Case, c_ast.Default)):
+        if (isinstance(node, (c_ast.Label, c_ast.While, c_ast.DoWhile, c_ast.For, c_ast.Switch, c_ast.Case, c_ast.Default))
+                or self._is_setjmp_call(node)):
             return True
         for _, ch in node.children():
             if self._needs_blocks(ch):
@@ -5553,7 +5689,12 @@ class Compiler:
         head, body, after = self._fsm_new(), self._fsm_new(), self._fsm_new()
         self._fsm_jump_to(head)
         self._fsm_open_at(head)
-        ce, ct = self.gen_expr(node.cond)
+        bound = self._fsm_hoist_setjmp(node.cond)
+        try:
+            ce, ct = self.gen_expr(node.cond)
+        finally:
+            for k in bound:
+                self._sj_subst.pop(k, None)
         self._fsm_split(self._not(self.as_bool(ce, ct)), after, body)
         self._fsm_open_at(body)
         self._fsm_brk.append(("loop", after, head))
@@ -5576,7 +5717,12 @@ class Compiler:
         if self._fsm_open:
             self._fsm_jump_to(cond_b)
         self._fsm_open_at(cond_b)
-        ce, ct = self.gen_expr(node.cond)
+        bound = self._fsm_hoist_setjmp(node.cond)
+        try:
+            ce, ct = self.gen_expr(node.cond)
+        finally:
+            for k in bound:
+                self._sj_subst.pop(k, None)
         self._fsm_split(self.as_bool(ce, ct), body, after)
         self._fsm_open_at(after)
 
@@ -5595,7 +5741,12 @@ class Compiler:
         if node.cond is None:
             self._fsm_jump_to(body)
         else:
-            ce, ct = self.gen_expr(node.cond)
+            bound = self._fsm_hoist_setjmp(node.cond)
+            try:
+                ce, ct = self.gen_expr(node.cond)
+            finally:
+                for k in bound:
+                    self._sj_subst.pop(k, None)
             self._fsm_split(self._not(self.as_bool(ce, ct)), after, body)
         self._fsm_open_at(body)
         self._fsm_brk.append(("loop", after, step))
@@ -5613,8 +5764,13 @@ class Compiler:
         self._fsm_open_at(after)
 
     def _fsm_switch(self, node: c_ast.Switch) -> None:
+        bound = self._fsm_hoist_setjmp(node.cond)
         self._fsm_ensure()
-        ce, ct = self.gen_expr(node.cond)
+        try:
+            ce, ct = self.gen_expr(node.cond)
+        finally:
+            for k in bound:
+                self._sj_subst.pop(k, None)
         ce, ct = self.promote(ce, ct)
         if ct.kind != "int":
             self.err("switch quantity is not an integer", node)
