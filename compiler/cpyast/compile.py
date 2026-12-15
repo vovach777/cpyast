@@ -24,14 +24,7 @@ from pycparser import c_ast, c_parser
 
 from cpyast.preprocess import PP, PreprocessError, preprocess
 
-try:
-    from libpy.stdio import parse_fmt as _parse_fmt
-except ImportError:
-    import os as _os_c
-    _libpy_root = _os_c.path.dirname(_os_c.path.dirname(_os_c.path.dirname(_os_c.path.abspath(__file__))))
-    if _libpy_root not in sys.path:
-        sys.path.insert(0, _libpy_root)
-    from libpy.stdio import parse_fmt as _parse_fmt
+from libpy.stdio import parse_fmt as _parse_fmt
 
 # ---------------------------------------------------------------------------
 # Types
@@ -3636,12 +3629,6 @@ class Compiler:
         if isinstance(node, c_ast.Continue):
             return self.emit_jump("continue", node)
         if isinstance(node, c_ast.EmptyStatement):
-            return
-        if isinstance(node, c_ast.Pragma):
-            self._handle_pragma(node)
-            return []
-        if isinstance(node, c_ast.Pragma):
-            self._handle_pragma(node)
             return []
         if isinstance(node, c_ast.Pragma):
             self._handle_pragma(node)

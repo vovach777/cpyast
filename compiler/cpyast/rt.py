@@ -18,10 +18,6 @@ import os
 import re
 import sys
 
-if "libpy" not in sys.modules and "__file__" in globals():
-    _libpy_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    if _libpy_root not in sys.path:
-        sys.path.insert(0, _libpy_root)
 try:
     from libpy.stdio import FileObj, Stdio, format_c, format_parsed, parse_fmt
 except ImportError:
