@@ -898,3 +898,33 @@ class Libc:
 
     def sem_destroy(self, sem):
         return 0
+
+    def memmove(self, d, s, n):
+        n = int(n)
+        if n > 0:
+            self._wb(d, self._rb(s, n))
+        return d
+
+    def strpbrk(self, s, accept):
+        b = self._rc(s)
+        acc = set(self._rc(accept))
+        for i, ch in enumerate(b):
+            if ch in acc:
+                return s + i
+        return 0
+
+    def strerror(self, errnum):
+        try:
+            msg = os.strerror(int(errnum)).encode("utf-8", "replace")
+        except (ValueError, OSError):
+            msg = f"Unknown error {int(errnum)}".encode("ascii")
+        buf = getattr(self, "_strerror_buf", 0)
+        if not buf:
+            buf = self._strerror_buf = self._alloc_static(128)
+        msg = msg[:127]
+        self._wb(buf, msg + b"\x00")
+        return buf
+
+    def isalnum(self, c):
+        c = int(c)
+        return 1 if 0 <= c < 128 and chr(c).isalnum() else 0
